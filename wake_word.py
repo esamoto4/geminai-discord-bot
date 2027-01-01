@@ -5,12 +5,12 @@ only in RAM on the host running the bot (sherpa-onnx keyword spotting, fully
 offline). Nothing is recorded, stored, or transmitted anywhere until the
 wake word (or /ask) opens a backend session.
 
-The spoken phrase stays Arabic («يا محمود / محمود», old «يا جيميناي» still
-works as a secondary wake name); the detector is the
+The spoken phrase stays Arabic («يا عماد / عماد», old «يا محمود» and
+«يا جيميناي» still work as secondary wake names); the detector is the
 tiny English GigaSpeech KWS model (~5 MB int8, vs ~318 MB for the old Vosk
 Arabic model that OOM-killed the bot on Render Free 512 MB), so the keyword
 list approximates the Arabic pronunciation with English BPE tokens
-(MAHMOUD / MAHMUD ... plus GEMINI / GEMINAI / JEMINAI). Accuracy for Arabic-accented speech is
+(IMAD / EMAD / AMAD ... plus MAHMOUD and GEMINI / GEMINAI). Accuracy for Arabic-accented speech is
 therefore not guaranteed; /ask always remains as fallback.
 """
 from __future__ import annotations
@@ -28,9 +28,10 @@ from typing import Callable, Iterable, Optional
 log = logging.getLogger("wake_word")
 
 DEFAULT_WAKE_WORDS = (
-    # Primary name (2027-01-01 rename): محمود.
+    # Primary name (2027-01-01 rename): عماد.
+    "عماد", "يا عماد", "عمادي", "يا عمادي",
+    # Secondary: old names still wake him.
     "محمود", "يا محمود", "محمودي", "يا محمودي",
-    # Secondary: old name still wakes him.
     "جيميناي", "يا جيميناي", "جمناي", "يا جمناي", "جيميني", "يا جيميني",
 )
 DEFAULT_HUSH_PHRASES = ("اسكت", "اسكتي", "سكّت", "وقف كلام")
@@ -115,12 +116,37 @@ class WakeWordDetector:
 # Offline Arabic-TTS sweep (33 degraded positives / 37 negatives):
 # 3.0/0.12 = 25/33 pos, 5 false; near+core 5.0/0.05+replay = 29/33 pos,
 # 7 false (mostly «يا جماعة...جيم»-like speech). Accepted tradeoff.
-# 2027-01-01 rename: primary wake name is now «محمود» (mah-MOOD); its
-# variants come first below, all tokens verified in tokens.txt
-# (▁MA/H/MO/▁MO/U/D/O/A/E/▁MU/▁ME). Old جيميناي variants stay as
-# secondary so the old call still works.
+# 2027-01-01 rename: primary wake name is now «عماد» (ee-MAAD); its
+# variants come first below. Every token used (▁/I/E/A/U/O/MA/M/D/Y)
+# already appears in the محمود/جيميناي lines verified against tokens.txt.
+# AHMAD-like forms are deliberately excluded so calling a friend named
+# أحمد does not wake him. Old محمود/جيميناي variants stay as secondary
+# so the old calls still work.
 DEFAULT_KEYWORDS = (
-    # --- محمود primary: MAHMOUD / MAHMUD / MAHMOOD + near/slurred ---
+    # --- عماد primary: IMAD / EMAD / AMAD + near/slurred ---
+    ("IMAD", "▁ I MA D"),
+    ("YA_IMAD", "▁ Y A ▁ I MA D"),
+    ("EMAD", "▁ E MA D"),
+    ("YA_EMAD", "▁ Y A ▁ E MA D"),
+    ("AMAD", "▁ A MA D"),
+    ("YA_AMAD", "▁ Y A ▁ A MA D"),
+    ("EEMAD", "▁ E E MA D"),
+    ("YA_EEMAD", "▁ Y A ▁ E E MA D"),
+    ("IMAAD", "▁ I MA A D"),
+    ("YA_IMAAD", "▁ Y A ▁ I MA A D"),
+    ("EMAAD", "▁ E MA A D"),
+    ("YA_EMAAD", "▁ Y A ▁ E MA A D"),
+    ("IMAD_SPLIT", "▁ I M A D"),
+    ("YA_IMAD_SPLIT", "▁ Y A ▁ I M A D"),
+    ("EMAD_SPLIT", "▁ E M A D"),
+    ("YA_EMAD_SPLIT", "▁ Y A ▁ E M A D"),
+    ("UMAD", "▁ U MA D"), ("YA_UMAD", "▁ Y A ▁ U MA D"),
+    ("OUMAD", "▁ O U MA D"), ("YA_OUMAD", "▁ Y A ▁ O U MA D"),
+    ("IMADI", "▁ I MA D I"), ("YA_IMADI", "▁ Y A ▁ I MA D I"),
+    ("EMADI", "▁ E MA D I"), ("YA_EMADI", "▁ Y A ▁ E MA D I"),
+    ("IMAD_A", "▁ I MA D A"), ("IMAD_E", "▁ I MA D E"),
+    ("YAIMAD", "▁ Y A I MA D"), ("YAEMAD", "▁ Y A E MA D"),
+    # --- محمود secondary (old name, still wakes) ---
     ("MAHMOUD", "▁MA H MO U D"),
     ("YA_MAHMOUD", "▁ Y A ▁MA H MO U D"),
     ("MAHMUD", "▁MA H M U D"),
@@ -137,7 +163,7 @@ DEFAULT_KEYWORDS = (
     ("MAHMOUD_A", "▁MA H MO U D A"), ("MAHMOUD_E", "▁MA H MO U D E"),
     ("YAMAHMOUD", "▁ Y A MA H MO U D"),
     ("MAHMO", "▁MA H MO"), ("YA_MAHMO", "▁ Y A ▁MA H MO"),
-    # --- جيميناي secondary (old name, still wakes) ---
+    # --- جيميناي secondary (older name, still wakes) ---
     ("GEMINI", "▁G E M IN I"),
     ("YA_GEMINI", "▁ Y A ▁G E M IN I"),
     ("GEMINAI", "▁G E M IN A I"),
@@ -234,7 +260,7 @@ def _keywords_file(score: float, threshold: float) -> str:
     Per-line :score/#threshold override the spotter-wide defaults in
     sherpa-onnx, so the env values must be baked into the lines themselves
     or WAKE_KEYWORDS_* would silently do nothing (the old bug)."""
-    fd, path = tempfile.mkstemp(prefix="mahmoud-keywords-", suffix=".txt")
+    fd, path = tempfile.mkstemp(prefix="imad-keywords-", suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write("\n".join(_keyword_lines(score, threshold)) + "\n")
     return path
@@ -256,7 +282,7 @@ def _get_spotter(model_path: str, keywords_file: Optional[str]):
             joiner=os.path.join(model_path, _MODEL_FILES["joiner"]),
             keywords_file=keywords_file or _keywords_file(score, threshold),
             num_threads=1,  # Render Free is 0.1 CPU; more threads only add RAM
-            max_active_paths=8,  # ~70 near variants compete in beam
+            max_active_paths=8,  # 112 near variants compete in beam
             keywords_score=score,
             keywords_threshold=threshold,
             num_trailing_blanks=1,  # trigger even if he keeps talking after the name
@@ -371,7 +397,7 @@ class SherpaWakeListener:
         self.stats["last_trigger_at"] = time.monotonic()
         log.info("sherpa KWS heard keyword %s", heard)
         # Reuse the transcript detector purely for its cooldown guard.
-        phrase = "محمود" if "محمود" in self.detector.wake_words else self.detector.wake_words[0]
+        phrase = "عماد" if "عماد" in self.detector.wake_words else self.detector.wake_words[0]
         return self.detector.feed_transcript(phrase)
 
     # ------------------------------------------------ segment replay pass

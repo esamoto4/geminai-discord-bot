@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Discord voice bot «محمود» -> Gemini Live (default, free tier) or Qwen-Audio-4-Live.
+"""Discord voice bot «عماد» -> Gemini Live (default, free tier) or Qwen-Audio-4-Live.
 
 Behaviour contract (quota protection first):
 - The bot can stay in the voice room 24/7. While silent there is NO backend
   WebSocket session at all, so zero free-quota use. Silent audio is only
-  processed locally (offline sherpa-onnx keyword spotting for «محمود / يا محمود»,
-  old «جيميناي» still works),
+  processed locally (offline sherpa-onnx keyword spotting for «عماد / يا عماد»,
+  old «محمود»/«جيميناي» still work),
   in RAM, never recorded/stored/transmitted.
 - Gemini: /ask or the wake word opens a session WINDOW up to 30 minutes
   (MAX_SESSION_S=1800) with many questions reusing the same session.
@@ -1011,7 +1011,7 @@ class GuildSession:
             now = time.monotonic()
             remaining = self.window.remaining_s(now)
             state_ar = "أسمعك الحين (دور نشط)" if self.window.turn_active else \
-                "النافذة مفتوحة بس البوابة مسكرة — كلام الروم ما يروح لـ Gemini، نادني «يا محمود»"
+                "النافذة مفتوحة بس البوابة مسكرة — كلام الروم ما يروح لـ Gemini، نادني «يا عماد»"
             lines.append(
                 f"نافذة جلسة Gemini مفتوحة: باقي {remaining / 60:.1f} من {MAX_SESSION_S / 60:.0f} دقيقة، "
                 f"أسئلة هذي الجلسة: {self.window.turns}. {state_ar}. "
@@ -1064,14 +1064,14 @@ def get_session(guild_id: int) -> GuildSession:
     return sessions.setdefault(guild_id, GuildSession(guild_id))
 
 
-# Essam renamed the bot «محمود» (2027-01-01); the per-guild nickname is
-# what members see in the server, so display "محمود" there. (Account
+# Essam renamed the bot «عماد» (2027-01-01); the per-guild nickname is
+# what members see in the server, so display "عماد" there. (Account
 # username is changed separately in the Discord Developer Portal.)
-GUILD_NICKNAME = "محمود"
+GUILD_NICKNAME = "عماد"
 
 
 async def ensure_guild_nickname(guild) -> None:
-    """Set the bot's nickname in ``guild`` to "محمود" if it differs.
+    """Set the bot's nickname in ``guild`` to "عماد" if it differs.
 
     Best-effort only: a missing member object or missing Manage Nicknames
     permission must never break joining/ready handling.
@@ -1102,7 +1102,7 @@ async def do_join(ctx) -> str:
     except Exception as exc:
         return f"ما قدرت أدخل الروم: {exc!r}"
     await ensure_guild_nickname(ctx.guild)
-    wake_note = "نادني «يا محمود»" if session.wake.available else "اكتب /ask"
+    wake_note = "نادني «يا عماد»" if session.wake.available else "اكتب /ask"
     return f"أنا معكم بالروم وساكت تمامًا (صفر استهلاك). {wake_note} إذا تبغاني أرد، وقول «اسكت» أو /hush عشان أسكت."
 
 
@@ -1134,7 +1134,7 @@ async def do_ask(ctx) -> str:
         return f"ما قدرت أفتح جلسة {BACKEND_LABEL}. شيّك المفتاح وحدود الخطة المجانية."
     if VOICE_BACKEND == "gemini":
         return (
-            "أسمعك الحين 🎙️ اسأل، وبعد جوابي تقدر تناديني «يا محمود» لأسئلة ثانية "
+            "أسمعك الحين 🎙️ اسأل، وبعد جوابي تقدر تناديني «يا عماد» لأسئلة ثانية "
             f"بنفس الجلسة لين {MAX_SESSION_S / 60:.0f} دقيقة. بين الأسئلة كلام الروم ما يروح لـ Gemini. "
             "قول «اسكت» أو /hush يسكّر النافذة."
         )
@@ -1147,7 +1147,7 @@ async def do_ask(ctx) -> str:
 async def do_hush(ctx) -> str:
     session = get_session(ctx.guild.id)
     was_active = await session.hush("hush-command")
-    return "سكّرت الجلسة وسكتّ ✅ ما عاد يستهلك من الحصة، وأسمع كلمة «محمود» بس." \
+    return "سكّرت الجلسة وسكتّ ✅ ما عاد يستهلك من الحصة، وأسمع كلمة «عماد» بس (و«محمود»/«جيميناي» القديمة تشتغل بعد)." \
         if was_active else "أنا ساكت أصلًا والجلسة مسكرة (صفر استهلاك)."
 
 
@@ -1248,13 +1248,13 @@ async def on_voice_state_update(member, before, after) -> None:
 
 
 # Slash commands -------------------------------------------------------------
-@bot.tree.command(name="join", description="يدخل محمود رومك الصوتي ويسكت")
+@bot.tree.command(name="join", description="يدخل عماد رومك الصوتي ويسكت")
 async def slash_join(interaction: discord.Interaction) -> None:
     await interaction.response.defer()
     await interaction.followup.send(await do_join(interaction))
 
 
-@bot.tree.command(name="leave", description="يطلع محمود من الروم ويسكر الجلسة")
+@bot.tree.command(name="leave", description="يطلع عماد من الروم ويسكر الجلسة")
 async def slash_leave(interaction: discord.Interaction) -> None:
     await interaction.response.defer()
     await interaction.followup.send(await do_leave(interaction))
@@ -1272,7 +1272,7 @@ async def slash_hush(interaction: discord.Interaction) -> None:
     await interaction.followup.send(await do_hush(interaction))
 
 
-@bot.tree.command(name="status", description="حالة محمود واستهلاك الجلسات")
+@bot.tree.command(name="status", description="حالة عماد واستهلاك الجلسات")
 async def slash_status(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(await do_status(interaction))
 
@@ -1329,7 +1329,7 @@ def _health_server() -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = b"mahmoud ok"
+            body = b"imad ok"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(body)))
