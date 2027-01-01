@@ -4,7 +4,7 @@
 Behaviour contract (quota protection first):
 - The bot can stay in the voice room 24/7. While silent there is NO backend
   WebSocket session at all, so zero free-quota use. Silent audio is only
-  processed locally (offline Vosk wake-word spotting for «جيميناي / يا جيميناي»),
+  processed locally (offline sherpa-onnx keyword spotting for «جيميناي / يا جيميناي»),
   in RAM, never recorded/stored/transmitted.
 - Gemini: /ask or the wake word opens a session WINDOW up to 30 minutes
   (MAX_SESSION_S=1800) with many questions reusing the same session.
@@ -140,29 +140,38 @@ WAKE_BEEP = _beep_pcm()
 class StreamingAudioSource(discord.AudioSource):
     """discord.py pulls 20 ms frames via read() from a thread."""
 
+    MAX_BUFFERED_BYTES = DISCORD_FRAME_BYTES * 1500  # ~30 s, bounds RAM
+
     def __init__(self) -> None:
         self._chunks: collections.deque[bytes] = collections.deque()
         self._buffer = bytearray()
+        self._queued_bytes = 0
         self._lock = threading.Lock()
 
     def feed(self, pcm_stereo_48k: bytes) -> None:
         with self._lock:
             self._chunks.append(pcm_stereo_48k)
+            self._queued_bytes += len(pcm_stereo_48k)
+            while self._queued_bytes > self.MAX_BUFFERED_BYTES and len(self._chunks) > 1:
+                self._queued_bytes -= len(self._chunks.popleft())
 
     def clear(self) -> None:
         with self._lock:
             self._chunks.clear()
             self._buffer.clear()
+            self._queued_bytes = 0
 
     @property
     def buffered_bytes(self) -> int:
         with self._lock:
-            return len(self._buffer) + sum(len(c) for c in self._chunks)
+            return len(self._buffer) + self._queued_bytes
 
     def read(self) -> bytes:
         with self._lock:
             while len(self._buffer) < DISCORD_FRAME_BYTES and self._chunks:
-                self._buffer.extend(self._chunks.popleft())
+                chunk = self._chunks.popleft()
+                self._queued_bytes -= len(chunk)
+                self._buffer.extend(chunk)
             if len(self._buffer) >= DISCORD_FRAME_BYTES:
                 frame = bytes(self._buffer[:DISCORD_FRAME_BYTES])
                 del self._buffer[:DISCORD_FRAME_BYTES]
@@ -206,6 +215,8 @@ if voice_recv is not None:
         def pop_mixed_frame(self) -> bytes:
             frames = []
             with self.lock:
+                for user_id in [uid for uid, b in self.buffers.items() if not b]:
+                    del self.buffers[user_id]
                 for buf in self.buffers.values():
                     if len(buf) >= DISCORD_FRAME_BYTES:
                         frames.append(bytes(buf[:DISCORD_FRAME_BYTES]))
@@ -492,6 +503,8 @@ class GuildSession:
         if not self.wake.available:
             return
         self._wake_buffer.extend(discord_frame_to_qwen(frame))
+        if len(self._wake_buffer) > 32000:  # ~1 s cap if the executor stalls
+            del self._wake_buffer[: len(self._wake_buffer) - 32000]
         if len(self._wake_buffer) >= 3200:
             chunk = bytes(self._wake_buffer)
             self._wake_buffer.clear()

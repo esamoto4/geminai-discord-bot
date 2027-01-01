@@ -1,3 +1,4 @@
-# Optional: offline Arabic wake-word spotting («جيميناي / يا جيميناي») via Vosk.
-# Without this (or without the Arabic model) the bot still works with /ask.
-vosk>=0.3.45
+# Optional: offline wake-word spotting («يا جيميناي / جيميناي») via the tiny
+# sherpa-onnx English GigaSpeech KWS model (~5 MB int8). Without this (or
+# without the model) the bot still works with /ask.
+sherpa-onnx==2.0.4
