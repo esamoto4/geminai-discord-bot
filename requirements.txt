@@ -1,5 +1,5 @@
 discord.py[voice]==2.7.1
 discord-ext-voice-recv==0.5.2a179
-davey>=0.1.6,<0.3
+davey>=0.2,<0.3  # >=0.2: prepare/execute_transition API the DAVE patch relies on
 websockets>=13,<16
 PyNaCl>=1.5

@@ -73,6 +73,16 @@ log = logging.getLogger("discord_voice_bot")
 # turn any undecryptable/corrupt packet into 20 ms of silence, and make the
 # router loop survive per-decoder errors. Verified against discord.py 2.7.1
 # + voice-recv 0.5.2a179 + davey (decrypt(user_id, MediaType.audio, packet)).
+#
+# Root cause of NoDecryptorForUser (live, Jan 2027): davey 0.2 changed the
+# transition API — process_commit()/process_welcome() no longer install keys;
+# DaveSession.prepare_transition(tid, version) must be called afterwards and
+# execute_transition(tid) on opcode 22 (immediately for tid 0) before any
+# per-user decryptor exists. discord.py 2.7.1 never calls either (it only
+# tracks pending transitions and sends transition-ready), so the session
+# stayed not-ready forever: first UnencryptedWhenPassthroughDisabled, then
+# NoDecryptorForUser on every packet, dave_ok=0. The gateway patch below
+# supplies the missing prepare (before transition-ready is sent) + execute.
 VOICE_RECV_STATS = {"dave_ok": 0, "passthrough_ok": 0, "dave_fail": 0,
                     "unknown_ssrc": 0, "opus_skip": 0}
 _VOICE_STATS_LOCK = threading.Lock()
@@ -84,6 +94,61 @@ def _voice_stat(name: str) -> int:
     with _VOICE_STATS_LOCK:
         VOICE_RECV_STATS[name] += 1
         return VOICE_RECV_STATS[name]
+
+
+def _dave_session_diag(session) -> str:
+    """One-line DAVE session state for logs/status (ids only, no secrets)."""
+    if session is None:
+        return "session=none"
+    try:
+        users = session.get_user_ids()
+    except Exception:
+        users = "?"
+    return (f"ready={getattr(session, 'ready', '?')} "
+            f"status={getattr(session, 'status', '?')} "
+            f"epoch={getattr(session, 'epoch', '?')} "
+            f"can_encrypt={getattr(session, 'can_encrypt', '?')} "
+            f"group_users={users}")
+
+
+# transition_ids we already prepared per DaveSession (id(session) -> {tid})
+_DAVE_PREPARED: dict = {}
+
+
+def _dave_prepare(session, transition_id: int, protocol_version: int) -> bool:
+    """prepare_transition once per tid; log session state. Never raises."""
+    if session is None or not hasattr(session, "prepare_transition"):
+        return False
+    prepared = _DAVE_PREPARED.setdefault(id(session), set())
+    if transition_id in prepared:
+        return True
+    try:
+        session.prepare_transition(int(transition_id), int(protocol_version))
+    except Exception as exc:
+        log.warning("DAVE prepare_transition(tid=%s, v=%s) failed: %r; %s",
+                    transition_id, protocol_version, exc,
+                    _dave_session_diag(session))
+        return False
+    prepared.add(transition_id)
+    log.info("DAVE transition prepared tid=%s v=%s; %s",
+             transition_id, protocol_version, _dave_session_diag(session))
+    return True
+
+
+def _dave_execute(session, transition_id: int) -> bool:
+    """execute_transition; this is what creates per-user decryptors."""
+    if session is None or not hasattr(session, "execute_transition"):
+        return False
+    try:
+        done = session.execute_transition(int(transition_id))
+    except Exception as exc:
+        log.warning("DAVE execute_transition(tid=%s) failed: %r; %s",
+                    transition_id, exc, _dave_session_diag(session))
+        return False
+    _DAVE_PREPARED.get(id(session), set()).discard(transition_id)
+    log.info("DAVE transition executed tid=%s applied=%s; %s",
+             transition_id, done, _dave_session_diag(session))
+    return bool(done)
 
 
 def _dave_decrypt_packet(decoder, packet) -> bool:
@@ -127,8 +192,14 @@ def _dave_decrypt_packet(decoder, packet) -> bool:
         packet.decrypted_data = _OPUS_SILENCE_FRAME
         count = _voice_stat("dave_fail")
         if count % 50 == 1:
-            log.warning("DAVE decrypt failed (#%d, ssrc %s): %r",
-                        count, getattr(decoder, "ssrc", "?"), exc)
+            _sess = None
+            try:
+                _sess = decoder.sink.voice_client._connection.dave_session
+            except Exception:
+                pass
+            log.warning("DAVE decrypt failed (#%d, ssrc %s): %r; %s",
+                        count, getattr(decoder, "ssrc", "?"), exc,
+                        _dave_session_diag(_sess))
     return False
 
 
@@ -196,7 +267,88 @@ def _install_voice_recv_patches() -> bool:
 
         _safe_do_run._geminai_patched = True  # type: ignore[attr-defined]
         router_cls._do_run = _safe_do_run
+    _install_dave_transition_patches()
     log.info("voice-recv DAVE/Opus patch installed")
+    return True
+
+
+def _install_dave_transition_patches() -> bool:
+    """Supply davey>=0.2 prepare/execute_transition calls discord.py omits.
+
+    - send_transition_ready: prepare BEFORE telling the gateway we are
+      ready (discord.py calls it right after process_commit/process_welcome
+      and after opcode 21), so opcode 22 cannot arrive before keys are staged.
+    - VoiceConnectionState._execute_transition: prepare first if needed
+      (tid 0 executes immediately, no ready/opcode 22), then execute the
+      session transition — this activates the epoch keys and creates the
+      per-user decryptors decrypt() needs.
+    - received_binary_message: commit/welcome with tid 0 never sends ready,
+      so prepare+execute right after upstream processes it.
+    Idempotent; every step logs session state and never breaks the gateway.
+    """
+    try:
+        from discord.gateway import DiscordVoiceWebSocket
+        from discord.voice_state import VoiceConnectionState
+    except Exception as exc:  # pragma: no cover - version drift guard
+        log.warning("DAVE transition patch unavailable: %r", exc)
+        return False
+
+    ws_cls = DiscordVoiceWebSocket
+    if not getattr(ws_cls.send_transition_ready, "_geminai_patched", False):
+        orig_ready = ws_cls.send_transition_ready
+
+        async def _patched_ready(self, transition_id, _orig=orig_ready):
+            try:
+                state = self._connection
+                version = state.dave_pending_transitions.get(
+                    transition_id, state.dave_protocol_version)
+                _dave_prepare(state.dave_session, transition_id, version)
+            except Exception as exc:
+                log.warning("DAVE prepare before ready failed: %r", exc)
+            return await _orig(self, transition_id)
+
+        _patched_ready._geminai_patched = True  # type: ignore[attr-defined]
+        ws_cls.send_transition_ready = _patched_ready
+
+    if not getattr(ws_cls.received_binary_message, "_geminai_patched", False):
+        orig_binary = ws_cls.received_binary_message
+
+        async def _patched_binary(self, msg, _orig=orig_binary):
+            await _orig(self, msg)
+            try:
+                # msg: seq(2) + opcode(1) + [transition_id(2) + payload]
+                if len(msg) >= 5 and msg[2] in (29, 30):  # commit / welcome
+                    transition_id = struct.unpack_from(">H", msg, 3)[0]
+                    state = self._connection
+                    log.info("DAVE %s processed tid=%s; %s",
+                             "commit" if msg[2] == 29 else "welcome",
+                             transition_id,
+                             _dave_session_diag(state.dave_session))
+                    if transition_id == 0:
+                        await state._execute_transition(0)
+            except Exception as exc:
+                log.warning("DAVE binary transition hook failed: %r", exc)
+
+        _patched_binary._geminai_patched = True  # type: ignore[attr-defined]
+        ws_cls.received_binary_message = _patched_binary
+
+    state_cls = VoiceConnectionState
+    if not getattr(state_cls._execute_transition, "_geminai_patched", False):
+        orig_execute = state_cls._execute_transition
+
+        async def _patched_execute(self, transition_id, _orig=orig_execute):
+            session = getattr(self, "dave_session", None)
+            version = self.dave_pending_transitions.get(
+                transition_id, self.dave_protocol_version)
+            # tid 0 (init/reset/downgrade) and any execute that somehow
+            # arrives unprepared: stage keys before switching to them.
+            _dave_prepare(session, transition_id, version)
+            await _orig(self, transition_id)
+            _dave_execute(session, transition_id)
+
+        _patched_execute._geminai_patched = True  # type: ignore[attr-defined]
+        state_cls._execute_transition = _patched_execute
+    log.info("DAVE transition patch installed (prepare/execute)")
     return True
 
 
@@ -440,10 +592,11 @@ class GuildSession:
         self._ensure_audio_loop()
         _state = getattr(self.voice, "_connection", None)
         log.info("Joined voice channel %s (guild %s), silent; "
-                 "dave_protocol_version=%s dave_session=%s",
+                 "dave_protocol_version=%s %s pending_transitions=%s",
                  channel.id, self.guild_id,
                  getattr(_state, "dave_protocol_version", "?"),
-                 "ready" if getattr(_state, "dave_session", None) is not None else "none")
+                 _dave_session_diag(getattr(_state, "dave_session", None)),
+                 getattr(_state, "dave_pending_transitions", "?"))
 
     async def _teardown_voice(self) -> None:
         if self.voice is not None:
@@ -735,7 +888,10 @@ class GuildSession:
         lines = [f"بالروم: {'إيه' if self.in_voice else 'لا'}",
                  "استقبال الصوت (DAVE): فك ناجح {dave_ok}، passthrough ناجح {passthrough_ok}، فشل {dave_fail}، "
                  "ssrc مجهول {unknown_ssrc}، حزم تالفة تخطيتها {opus_skip}".format(
-                     **VOICE_RECV_STATS)]
+                     **VOICE_RECV_STATS),
+                 "DAVE session: " + _dave_session_diag(
+                     getattr(getattr(self.voice, "_connection", None),
+                             "dave_session", None))]
         if self.active and self.started_at and VOICE_BACKEND == "gemini":
             now = time.monotonic()
             remaining = self.window.remaining_s(now)
