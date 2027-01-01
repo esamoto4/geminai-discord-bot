@@ -97,11 +97,14 @@ class SessionWindow:
     """
 
     def __init__(self, max_session_s: float = 1800.0, idle_close_s: float = 300.0,
-                 turn_grace_s: float = 10.0, turn_idle_gate_s: float = 20.0) -> None:
+                 turn_grace_s: float = 10.0, turn_idle_gate_s: float = 20.0,
+                 first_speech_gate_s: float = 120.0) -> None:
         self.max_session_s = max_session_s
         self.idle_close_s = idle_close_s
         self.turn_grace_s = turn_grace_s
         self.turn_idle_gate_s = turn_idle_gate_s
+        self.first_speech_gate_s = first_speech_gate_s
+        self._heard_in_turn = False
         self.opened_at: float | None = None
         self.turns = 0
         self.turn_active = False
@@ -132,6 +135,7 @@ class SessionWindow:
         if not self.turn_active:
             self.turns += 1
         self.turn_active = True
+        self._heard_in_turn = False
         self._grace_until = None
         self._last_turn_activity_at = now
         self._last_speech_at = now
@@ -139,6 +143,7 @@ class SessionWindow:
 
     def note_speech(self, now: float) -> None:
         if self.turn_active:
+            self._heard_in_turn = True
             self._last_speech_at = now
             self._last_turn_activity_at = now
             if self._grace_until is not None:
@@ -147,6 +152,7 @@ class SessionWindow:
 
     def note_output(self, now: float) -> None:
         if self.turn_active:
+            self._heard_in_turn = True
             self._last_output_at = now
             self._last_turn_activity_at = now
 
@@ -165,9 +171,14 @@ class SessionWindow:
             self.turn_active = False
             self._grace_until = None
             return False
+        # Before any speech/output in this turn (/ask just pressed, user
+        # about to talk) keep listening far longer than the between-turns
+        # idle gate, so a slow start does not close the gate on silence.
+        idle_limit = self.turn_idle_gate_s if self._heard_in_turn else max(
+            self.turn_idle_gate_s, self.first_speech_gate_s)
         if self._grace_until is None \
-                and now - max(self._last_speech_at, self._last_output_at) > self.turn_idle_gate_s \
-                and self.turns > 0 and now - self.opened_at > self.turn_idle_gate_s:
+                and now - max(self._last_speech_at, self._last_output_at) > idle_limit \
+                and self.turns > 0 and now - self.opened_at > idle_limit:
             # No turnComplete and long silence both ways: close the gate
             # (session window itself stays open for the next wake word).
             self.turn_active = False

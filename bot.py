@@ -73,7 +73,8 @@ log = logging.getLogger("discord_voice_bot")
 # turn any undecryptable/corrupt packet into 20 ms of silence, and make the
 # router loop survive per-decoder errors. Verified against discord.py 2.7.1
 # + voice-recv 0.5.2a179 + davey (decrypt(user_id, MediaType.audio, packet)).
-VOICE_RECV_STATS = {"dave_ok": 0, "dave_fail": 0, "unknown_ssrc": 0, "opus_skip": 0}
+VOICE_RECV_STATS = {"dave_ok": 0, "passthrough_ok": 0, "dave_fail": 0,
+                    "unknown_ssrc": 0, "opus_skip": 0}
 _VOICE_STATS_LOCK = threading.Lock()
 _OPUS_SILENCE_FRAME = b"\xf8\xff\xfe"  # voice_recv.rtp.OPUS_SILENCE
 _SILENCE_PCM = b"\x00" * DISCORD_FRAME_BYTES
@@ -85,22 +86,25 @@ def _voice_stat(name: str) -> int:
         return VOICE_RECV_STATS[name]
 
 
-def _dave_decrypt_packet(decoder, packet) -> None:
+def _dave_decrypt_packet(decoder, packet) -> bool:
     """In-place DAVE-decrypt packet.decrypted_data; silence on any failure.
 
     Never raises: this runs on voice-recv's router thread, where an escaping
-    exception ends all receiving. Plaintext/passthrough frames are left as-is.
+    exception ends all receiving. Returns True for a plaintext passthrough
+    frame (UnencryptedWhenPassthroughDisabled: sender sent plain Opus while
+    our DAVE session has passthrough disabled) so the caller can decode it
+    directly and count it only once Opus actually accepts it.
     """
     data = getattr(packet, "decrypted_data", None) or b""
     if not packet or len(data) <= 3 or data == _OPUS_SILENCE_FRAME:
-        return
+        return False
     try:
         vc = decoder.sink.voice_client
         state = getattr(vc, "_connection", None)
         version = getattr(state, "dave_protocol_version", 0) or 0
         session = getattr(state, "dave_session", None)
         if version <= 0:
-            return  # non-DAVE (e.g. stage channel): already plaintext
+            return False  # non-DAVE (e.g. stage channel): already plaintext
         if session is None:
             raise LookupError("DAVE session not ready")
         user_id = getattr(decoder, "_cached_id", None)
@@ -119,19 +123,23 @@ def _dave_decrypt_packet(decoder, packet) -> None:
             log.info("DAVE receive decrypt working (first frame, user %s)", user_id)
     except Exception as exc:
         if "unencrypted" in repr(exc).lower():
-            return  # passthrough frame: plaintext Opus, decode as-is
+            return True  # passthrough frame: plaintext Opus, decode as-is
         packet.decrypted_data = _OPUS_SILENCE_FRAME
         count = _voice_stat("dave_fail")
         if count % 50 == 1:
             log.warning("DAVE decrypt failed (#%d, ssrc %s): %r",
                         count, getattr(decoder, "ssrc", "?"), exc)
+    return False
 
 
 def _safe_decode_packet(original, decoder, packet):
     """DAVE-decrypt, then decode; corrupt packets become silence, never raise."""
-    _dave_decrypt_packet(decoder, packet)
+    passthrough = _dave_decrypt_packet(decoder, packet)
     try:
-        return original(decoder, packet)
+        result = original(decoder, packet)
+        if passthrough and _voice_stat("passthrough_ok") == 1:
+            log.info("DAVE passthrough plain-Opus decode working (first frame)")
+        return result
     except Exception as exc:  # discord.opus.OpusError and friends
         count = _voice_stat("opus_skip")
         if count % 50 == 1:
@@ -725,7 +733,7 @@ class GuildSession:
 
     def status_text(self) -> str:
         lines = [f"بالروم: {'إيه' if self.in_voice else 'لا'}",
-                 "استقبال الصوت (DAVE): فك ناجح {dave_ok}، فشل {dave_fail}، "
+                 "استقبال الصوت (DAVE): فك ناجح {dave_ok}، passthrough ناجح {passthrough_ok}، فشل {dave_fail}، "
                  "ssrc مجهول {unknown_ssrc}، حزم تالفة تخطيتها {opus_skip}".format(
                      **VOICE_RECV_STATS)]
         if self.active and self.started_at and VOICE_BACKEND == "gemini":

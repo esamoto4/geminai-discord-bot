@@ -282,6 +282,12 @@ class GeminiLiveSession:
             self.last_error = repr(exc)
             log.warning("Gemini receiver stopped: %s", exc)
         finally:
+            if not self._intentional_close:
+                log.warning(
+                    "Gemini receiver ended (intentional=False, error=%r, "
+                    "reconnects=%d, resumption_handle=%s)",
+                    self.last_error, self.reconnect_count,
+                    bool(self._resumption_handle))
             self.closed.set()
 
     async def close(self) -> None:
