@@ -651,7 +651,8 @@ async def do_join(ctx) -> str:
         return "مكتبة استقبال الصوت discord-ext-voice-recv غير مثبتة. ثبّت requirements.txt أول."
     session = get_session(ctx.guild.id)
     session.notify_channel = getattr(ctx, "channel", None)
-    author_voice = getattr(ctx.author, "voice", None)
+    author = getattr(ctx, "author", None) or getattr(ctx, "user", None)
+    author_voice = getattr(author, "voice", None)
     if author_voice is None or author_voice.channel is None:
         return "ادخل روم صوتي أول، بعدين اكتب /join"
     try:
