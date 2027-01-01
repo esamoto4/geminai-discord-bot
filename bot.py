@@ -63,6 +63,137 @@ from wake_word import DEFAULT_HUSH_PHRASES, contains_phrase, create_wake_listene
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("discord_voice_bot")
 
+# ------------------------------------------------- voice-recv DAVE / Opus fix
+# Discord made DAVE E2EE mandatory (Mar 2026). discord.py 2.7 negotiates it
+# and can *send*, but discord-ext-voice-recv (latest 0.5.2a179) only removes
+# the transport layer and feeds still-DAVE-encrypted frames to Opus, which
+# raises OpusError("corrupted stream") and kills its PacketRouter thread —
+# after that the bot hears nothing (wake word and /ask alike, same sink).
+# Patch: DAVE-decrypt each frame with discord.py's own session before Opus,
+# turn any undecryptable/corrupt packet into 20 ms of silence, and make the
+# router loop survive per-decoder errors. Verified against discord.py 2.7.1
+# + voice-recv 0.5.2a179 + davey (decrypt(user_id, MediaType.audio, packet)).
+VOICE_RECV_STATS = {"dave_ok": 0, "dave_fail": 0, "unknown_ssrc": 0, "opus_skip": 0}
+_VOICE_STATS_LOCK = threading.Lock()
+_OPUS_SILENCE_FRAME = b"\xf8\xff\xfe"  # voice_recv.rtp.OPUS_SILENCE
+_SILENCE_PCM = b"\x00" * DISCORD_FRAME_BYTES
+
+
+def _voice_stat(name: str) -> int:
+    with _VOICE_STATS_LOCK:
+        VOICE_RECV_STATS[name] += 1
+        return VOICE_RECV_STATS[name]
+
+
+def _dave_decrypt_packet(decoder, packet) -> None:
+    """In-place DAVE-decrypt packet.decrypted_data; silence on any failure.
+
+    Never raises: this runs on voice-recv's router thread, where an escaping
+    exception ends all receiving. Plaintext/passthrough frames are left as-is.
+    """
+    data = getattr(packet, "decrypted_data", None) or b""
+    if not packet or len(data) <= 3 or data == _OPUS_SILENCE_FRAME:
+        return
+    try:
+        vc = decoder.sink.voice_client
+        state = getattr(vc, "_connection", None)
+        version = getattr(state, "dave_protocol_version", 0) or 0
+        session = getattr(state, "dave_session", None)
+        if version <= 0:
+            return  # non-DAVE (e.g. stage channel): already plaintext
+        if session is None:
+            raise LookupError("DAVE session not ready")
+        user_id = getattr(decoder, "_cached_id", None)
+        if not user_id and vc is not None and hasattr(vc, "_get_id_from_ssrc"):
+            user_id = vc._get_id_from_ssrc(decoder.ssrc)
+        if not user_id:
+            _voice_stat("unknown_ssrc")
+            raise LookupError(f"no user mapped to ssrc {decoder.ssrc}")
+        import davey  # discord.py[voice] dependency; local to keep import cheap
+
+        plain = session.decrypt(int(user_id), davey.MediaType.audio, data)
+        if not plain:
+            raise LookupError("DAVE decrypt returned empty frame")
+        packet.decrypted_data = plain
+        if _voice_stat("dave_ok") == 1:
+            log.info("DAVE receive decrypt working (first frame, user %s)", user_id)
+    except Exception as exc:
+        if "unencrypted" in repr(exc).lower():
+            return  # passthrough frame: plaintext Opus, decode as-is
+        packet.decrypted_data = _OPUS_SILENCE_FRAME
+        count = _voice_stat("dave_fail")
+        if count % 50 == 1:
+            log.warning("DAVE decrypt failed (#%d, ssrc %s): %r",
+                        count, getattr(decoder, "ssrc", "?"), exc)
+
+
+def _safe_decode_packet(original, decoder, packet):
+    """DAVE-decrypt, then decode; corrupt packets become silence, never raise."""
+    _dave_decrypt_packet(decoder, packet)
+    try:
+        return original(decoder, packet)
+    except Exception as exc:  # discord.opus.OpusError and friends
+        count = _voice_stat("opus_skip")
+        if count % 50 == 1:
+            log.warning("Opus decode skipped corrupt packet (#%d, ssrc %s): %r",
+                        count, getattr(decoder, "ssrc", "?"), exc)
+        # A corrupted stream can poison decoder state; start fresh.
+        try:
+            from discord.ext.voice_recv.opus import Decoder as _VrDecoder
+
+            decoder._decoder = _VrDecoder()
+        except Exception:
+            pass
+        return packet, _SILENCE_PCM
+
+
+def _install_voice_recv_patches() -> bool:
+    """Idempotently patch voice-recv PacketDecoder + PacketRouter loop."""
+    if voice_recv is None:
+        return False
+    try:
+        from discord.ext.voice_recv import opus as _vr_opus
+        from discord.ext.voice_recv import router as _vr_router
+    except Exception as exc:  # pragma: no cover - version drift guard
+        log.warning("voice-recv patch unavailable: %r", exc)
+        return False
+    decoder_cls = _vr_opus.PacketDecoder
+    if not getattr(decoder_cls._decode_packet, "_geminai_patched", False):
+        original = decoder_cls._decode_packet
+
+        def _patched_decode(self, packet, _orig=original):
+            return _safe_decode_packet(_orig, self, packet)
+
+        _patched_decode._geminai_patched = True  # type: ignore[attr-defined]
+        decoder_cls._decode_packet = _patched_decode
+    router_cls = _vr_router.PacketRouter
+    if not getattr(router_cls._do_run, "_geminai_patched", False):
+
+        def _safe_do_run(self):
+            # Same as upstream _do_run, but one bad decoder/sink write must
+            # not kill receiving for everyone.
+            while not self._end_thread.is_set():
+                self.waiter.wait()
+                with self._lock:
+                    for decoder in list(self.waiter.items):
+                        try:
+                            data = decoder.pop_data()
+                            if data is not None:
+                                self.sink.write(data.source, data)
+                        except Exception as exc:
+                            count = _voice_stat("opus_skip")
+                            if count % 50 == 1:
+                                log.warning("PacketRouter skipped bad packet (#%d): %r",
+                                            count, exc)
+
+        _safe_do_run._geminai_patched = True  # type: ignore[attr-defined]
+        router_cls._do_run = _safe_do_run
+    log.info("voice-recv DAVE/Opus patch installed")
+    return True
+
+
+_install_voice_recv_patches()
+
 
 def _load_dotenv(path: str = ".env") -> None:
     """Tiny .env loader (systemd EnvironmentFile also works). No override."""
@@ -299,7 +430,12 @@ class GuildSession:
         self.gate.joined_voice()
         self.wake.reset()
         self._ensure_audio_loop()
-        log.info("Joined voice channel %s (guild %s), silent", channel.id, self.guild_id)
+        _state = getattr(self.voice, "_connection", None)
+        log.info("Joined voice channel %s (guild %s), silent; "
+                 "dave_protocol_version=%s dave_session=%s",
+                 channel.id, self.guild_id,
+                 getattr(_state, "dave_protocol_version", "?"),
+                 "ready" if getattr(_state, "dave_session", None) is not None else "none")
 
     async def _teardown_voice(self) -> None:
         if self.voice is not None:
@@ -588,7 +724,10 @@ class GuildSession:
                 self.gate.left_voice()
 
     def status_text(self) -> str:
-        lines = [f"بالروم: {'إيه' if self.in_voice else 'لا'}"]
+        lines = [f"بالروم: {'إيه' if self.in_voice else 'لا'}",
+                 "استقبال الصوت (DAVE): فك ناجح {dave_ok}، فشل {dave_fail}، "
+                 "ssrc مجهول {unknown_ssrc}، حزم تالفة تخطيتها {opus_skip}".format(
+                     **VOICE_RECV_STATS)]
         if self.active and self.started_at and VOICE_BACKEND == "gemini":
             now = time.monotonic()
             remaining = self.window.remaining_s(now)
