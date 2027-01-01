@@ -1,0 +1,4 @@
+discord.py[voice]>=2.3,<3
+discord-ext-voice-recv>=0.5.0a167
+websockets>=13,<16
+PyNaCl>=1.5

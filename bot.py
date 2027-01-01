@@ -1,0 +1,852 @@
+#!/usr/bin/env python3
+"""Discord voice bot «جيميناي» -> Gemini Live (default, free tier) or Qwen-Audio-4-Live.
+
+Behaviour contract (quota protection first):
+- The bot can stay in the voice room 24/7. While silent there is NO backend
+  WebSocket session at all, so zero free-quota use. Silent audio is only
+  processed locally (offline Vosk wake-word spotting for «جيميناي / يا جيميناي»),
+  in RAM, never recorded/stored/transmitted.
+- Gemini: /ask or the wake word opens a session WINDOW up to 30 minutes
+  (MAX_SESSION_S=1800) with many questions reusing the same session.
+  Room audio is locally gated: streamed to Gemini only during an active
+  turn (wake//ask until answer completes + TURN_GRACE_S follow-up grace);
+  between turns audio goes only to the local wake spotter and Gemini
+  cannot hear or interject. Window closes on /hush, spoken «اسكت»,
+  SESSION_IDLE_CLOSE_S (default 300s) without a turn, 30-min max, or leave.
+  Connection lifetime ~10 min is handled by session resumption; each
+  reconnect may count as another free-tier request.
+- Qwen backend is unchanged: session opens on /ask/wake, closes after
+  IDLE_TIMEOUT_S (20s) silence or MAX_SESSION_S (600s).
+- With DISCORD_GUILD_ID + DISCORD_VOICE_CHANNEL_ID set, the bot auto-joins
+  that channel on startup and rejoins after disconnects/restarts with
+  exponential backoff (unless someone ran /leave, which pauses auto-rejoin
+  until /join or a restart).
+- Secrets come only from environment variables; nothing is hardcoded/logged.
+
+Commands work both as slash commands (/join ...) and text commands (!join ...).
+"""
+from __future__ import annotations
+
+import asyncio
+import collections
+import logging
+import math
+import os
+import struct
+import threading
+import time
+from typing import Optional
+
+import discord
+from discord.ext import commands
+
+try:
+    from discord.ext import voice_recv
+except ImportError:  # pragma: no cover - handled with a clear message at runtime
+    voice_recv = None
+
+from audio_utils import (
+    DISCORD_FRAME_BYTES,
+    discord_frame_to_qwen,
+    mix_stereo_frames,
+    qwen_output_to_discord,
+    rms,
+)
+from gemini_client import DEFAULT_MODEL as GEMINI_DEFAULT_MODEL
+from gemini_client import FALLBACK_MODELS as GEMINI_FALLBACK_MODELS
+from gemini_client import FREE_RPD, FREE_RPM, FREE_TPM, GeminiLiveSession
+from qwen_client import QwenLiveSession
+from qwen_client import extract_input_transcript as qwen_input_transcript
+from state import Action, BotState, QuotaGate, SessionWindow, backoff_delay, quota_used_percent
+from wake_word import DEFAULT_HUSH_PHRASES, contains_phrase, create_wake_listener
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+log = logging.getLogger("discord_voice_bot")
+
+
+def _load_dotenv(path: str = ".env") -> None:
+    """Tiny .env loader (systemd EnvironmentFile also works). No override."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    except FileNotFoundError:
+        pass
+
+
+_load_dotenv()
+
+IDLE_TIMEOUT_S = float(os.environ.get("IDLE_TIMEOUT_S", "20"))  # Qwen only
+VOICE_BACKEND = os.environ.get("VOICE_BACKEND", "gemini").strip().lower()
+if VOICE_BACKEND not in ("gemini", "qwen"):
+    log.warning("VOICE_BACKEND=%r unknown; falling back to gemini", VOICE_BACKEND)
+    VOICE_BACKEND = "gemini"
+MAX_SESSION_S = float(os.environ.get(
+    "MAX_SESSION_S", "1800" if VOICE_BACKEND == "gemini" else "600"))
+SESSION_IDLE_CLOSE_S = float(os.environ.get("SESSION_IDLE_CLOSE_S", "300"))
+TURN_GRACE_S = float(os.environ.get("TURN_GRACE_S", "10"))
+TURN_IDLE_GATE_S = float(os.environ.get("TURN_IDLE_GATE_S", "30"))
+SPEECH_RMS_THRESHOLD = float(os.environ.get("SPEECH_RMS_THRESHOLD", "350"))
+BARGE_IN_MS = float(os.environ.get("BARGE_IN_MS", "300"))
+GEMINI_LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
+GEMINI_FALLBACKS = tuple(
+    m.strip() for m in os.environ.get(
+        "GEMINI_FALLBACK_MODELS", ",".join(GEMINI_FALLBACK_MODELS)).split(",")
+    if m.strip() and m.strip() != GEMINI_LIVE_MODEL
+)
+BACKEND_LABEL = "Gemini" if VOICE_BACKEND == "gemini" else "Qwen"
+
+
+def env_or_none(name: str) -> Optional[str]:
+    value = os.environ.get(name, "").strip()
+    return value or None
+
+
+def env_int_or_none(name: str) -> Optional[int]:
+    value = env_or_none(name)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        log.warning("%s is not a numeric ID; ignoring", name)
+        return None
+
+
+CONFIG_GUILD_ID = env_int_or_none("DISCORD_GUILD_ID")
+CONFIG_VOICE_CHANNEL_ID = env_int_or_none("DISCORD_VOICE_CHANNEL_ID")
+CONFIG_TEXT_CHANNEL_ID = env_int_or_none("DISCORD_TEXT_CHANNEL_ID")
+
+
+def _beep_pcm(freq: float = 880.0, ms: int = 140) -> bytes:
+    """Short confirmation beep, Discord format (48 kHz stereo PCM16)."""
+    n = 48000 * ms // 1000
+    frames = []
+    for i in range(n):
+        env = min(1.0, i / 480, (n - i) / 480)
+        sample = int(9000 * env * math.sin(2 * math.pi * freq * i / 48000))
+        frames.append(struct.pack("<hh", sample, sample))
+    return b"".join(frames)
+
+
+WAKE_BEEP = _beep_pcm()
+
+
+# ---------------------------------------------------------------- playback
+class StreamingAudioSource(discord.AudioSource):
+    """discord.py pulls 20 ms frames via read() from a thread."""
+
+    def __init__(self) -> None:
+        self._chunks: collections.deque[bytes] = collections.deque()
+        self._buffer = bytearray()
+        self._lock = threading.Lock()
+
+    def feed(self, pcm_stereo_48k: bytes) -> None:
+        with self._lock:
+            self._chunks.append(pcm_stereo_48k)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._chunks.clear()
+            self._buffer.clear()
+
+    @property
+    def buffered_bytes(self) -> int:
+        with self._lock:
+            return len(self._buffer) + sum(len(c) for c in self._chunks)
+
+    def read(self) -> bytes:
+        with self._lock:
+            while len(self._buffer) < DISCORD_FRAME_BYTES and self._chunks:
+                self._buffer.extend(self._chunks.popleft())
+            if len(self._buffer) >= DISCORD_FRAME_BYTES:
+                frame = bytes(self._buffer[:DISCORD_FRAME_BYTES])
+                del self._buffer[:DISCORD_FRAME_BYTES]
+                return frame
+            return b"\x00" * DISCORD_FRAME_BYTES
+
+    def is_opus(self) -> bool:
+        return False
+
+
+# ------------------------------------------------------------------ receive
+if voice_recv is not None:
+
+    class MixerSink(voice_recv.AudioSink):
+        """Collects per-user PCM; the audio loop mixes 20 ms frames.
+
+        Buffers live in RAM only and are drained/discarded every 20 ms;
+        nothing is recorded or stored."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.buffers: dict[int, bytearray] = {}
+            self.lock = threading.Lock()
+
+        def wants_opus(self) -> bool:
+            return False  # decoded 48 kHz stereo PCM16
+
+        def write(self, user, data) -> None:  # called from a receiver thread
+            if user is None or getattr(user, "bot", False):
+                return
+            pcm = getattr(data, "pcm", b"") or b""
+            if not pcm:
+                return
+            with self.lock:
+                buf = self.buffers.setdefault(user.id, bytearray())
+                buf.extend(pcm)
+                cap = DISCORD_FRAME_BYTES * 100  # ~2 s per user, bounds latency
+                if len(buf) > cap:
+                    del buf[: len(buf) - cap]
+
+        def pop_mixed_frame(self) -> bytes:
+            frames = []
+            with self.lock:
+                for buf in self.buffers.values():
+                    if len(buf) >= DISCORD_FRAME_BYTES:
+                        frames.append(bytes(buf[:DISCORD_FRAME_BYTES]))
+                        del buf[:DISCORD_FRAME_BYTES]
+                    elif buf:
+                        frames.append(bytes(buf) + b"\x00" * (DISCORD_FRAME_BYTES - len(buf)))
+                        buf.clear()
+            if not frames:
+                return b"\x00" * DISCORD_FRAME_BYTES
+            return mix_stereo_frames(frames)
+
+        def cleanup(self) -> None:
+            with self.lock:
+                self.buffers.clear()
+
+else:  # pragma: no cover
+    MixerSink = None  # type: ignore
+
+
+# ------------------------------------------------------------------- session
+class GuildSession:
+    """One guild: voice presence 24/7, backend session only when activated."""
+
+    def __init__(self, guild_id: int) -> None:
+        self.guild_id = guild_id
+        self.voice: Optional[discord.VoiceClient] = None
+        self.sink: Optional[MixerSink] = None
+        self.source = StreamingAudioSource()
+        self.session = None  # GeminiLiveSession | QwenLiveSession
+        self.gate = QuotaGate()
+        self.audio_task: Optional[asyncio.Task] = None
+        self._session_lock = asyncio.Lock()
+        self.started_at: Optional[float] = None
+        self.last_speech_at: float = 0.0
+        self.last_output_at: float = 0.0
+        self.total_session_seconds: float = 0.0
+        self.sessions_today: int = 0
+        self._sessions_day: str = ""
+        self.manual_leave = False
+        self.desired_channel_id: Optional[int] = None
+        self.notify_channel = None  # last text channel used for commands
+        self.wake = create_wake_listener()
+        self._wake_buffer = bytearray()
+        self._transcript_buffer = ""
+        self.current_model = GEMINI_LIVE_MODEL
+        self.window = SessionWindow(
+            max_session_s=MAX_SESSION_S, idle_close_s=SESSION_IDLE_CLOSE_S,
+            turn_grace_s=TURN_GRACE_S, turn_idle_gate_s=TURN_IDLE_GATE_S,
+        )
+        if self.wake.available:
+            log.info("Wake word listening enabled for guild %s: %s", guild_id, self.wake.detector.wake_words)
+        else:
+            log.info("Wake word unavailable for guild %s (%s); /ask only", guild_id, self.wake.reason)
+
+    @property
+    def active(self) -> bool:
+        return self.session is not None and not self.session.closed.is_set()
+
+    @property
+    def in_voice(self) -> bool:
+        return self.voice is not None and self.voice.is_connected()
+
+    # ------------------------------------------------------------ voice I/O
+    async def connect_to(self, channel) -> None:
+        if voice_recv is None:
+            raise RuntimeError("discord-ext-voice-recv غير مثبتة")
+        self.manual_leave = False
+        self.desired_channel_id = channel.id
+        if self.in_voice:
+            if self.voice.channel.id != channel.id:
+                await self.voice.move_to(channel)
+            self.gate.joined_voice()
+            self._ensure_audio_loop()
+            return
+        # Clean up any stale disconnected client first.
+        await self._teardown_voice()
+        self.voice = await channel.connect(cls=voice_recv.VoiceRecvClient)
+        self.sink = MixerSink()
+        self.voice.listen(self.sink)
+        self.gate.joined_voice()
+        self.wake.reset()
+        self._ensure_audio_loop()
+        log.info("Joined voice channel %s (guild %s), silent", channel.id, self.guild_id)
+
+    async def _teardown_voice(self) -> None:
+        if self.voice is not None:
+            try:
+                self.voice.stop_listening()
+            except Exception:
+                pass
+            try:
+                await self.voice.disconnect(force=True)
+            except Exception:
+                pass
+            self.voice = None
+            self.sink = None
+
+    async def leave(self, manual: bool = True) -> None:
+        if manual:
+            self.manual_leave = True
+        await self.stop_session("leave")
+        self.gate.left_voice()
+        if self.audio_task is not None:
+            self.audio_task.cancel()
+            try:
+                await self.audio_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self.audio_task = None
+        await self._teardown_voice()
+
+    def _ensure_audio_loop(self) -> None:
+        if self.audio_task is None or self.audio_task.done():
+            self.audio_task = asyncio.create_task(self._audio_loop())
+
+    # ---------------------------------------------------------- backend I/O
+    async def start_session(self, reason: str) -> bool:
+        """Open a backend session. Caller must have passed the QuotaGate."""
+        async with self._session_lock:
+            if self.active:
+                return True
+            if VOICE_BACKEND == "gemini":
+                api_key = env_or_none("GEMINI_API_KEY")
+                if not api_key:
+                    log.warning("GEMINI_API_KEY missing; cannot open session")
+                    self.gate.open_failed()
+                    return False
+                # Legitimate model fallback within one project/key: if the
+                # primary model refuses (e.g. 429), try the next free model.
+                # No account/key rotation. Each attempt counts as a request.
+                last_exc = None
+                for model in (GEMINI_LIVE_MODEL, *GEMINI_FALLBACKS):
+                    candidate = GeminiLiveSession(
+                        api_key, on_audio=self._on_session_audio,
+                        on_event=self._on_session_event, model=model,
+                        voice=env_or_none("GEMINI_VOICE"),
+                    )
+                    try:
+                        await candidate.connect()
+                    except Exception as exc:
+                        last_exc = exc
+                        log.warning("Gemini model %s connect failed (guild %s): %r",
+                                    model, self.guild_id, exc)
+                        await candidate.close()
+                        self._count_session_today()
+                        continue
+                    self.session = candidate
+                    self.current_model = model
+                    break
+                else:
+                    log.warning("All Gemini models failed (guild %s): %r",
+                                self.guild_id, last_exc)
+                    self.session = None
+                    self.gate.open_failed()
+                    return False
+            else:
+                workspace_id = env_or_none("QWEN_WORKSPACE_ID")
+                api_key = env_or_none("DASHSCOPE_API_KEY")
+                if not workspace_id or not api_key:
+                    log.warning("QWEN_WORKSPACE_ID/DASHSCOPE_API_KEY missing; cannot open session")
+                    self.gate.open_failed()
+                    return False
+                self.session = QwenLiveSession(
+                    workspace_id, api_key,
+                    on_audio=self._on_session_audio,
+                    on_event=self._on_session_event,
+                )
+            try:
+                if VOICE_BACKEND != "gemini":
+                    await self.session.connect()
+            except Exception as exc:
+                log.warning("%s connect failed (guild %s): %r", BACKEND_LABEL, self.guild_id, exc)
+                await self.session.close()
+                self.session = None
+                self.gate.open_failed()
+                return False
+            self.started_at = time.monotonic()
+            self.last_speech_at = self.started_at
+            self.last_output_at = self.started_at
+            self._transcript_buffer = ""
+            self._count_session_today()
+            if VOICE_BACKEND == "gemini":
+                self.window.open(time.monotonic())
+            if self.voice is not None and not self.voice.is_playing():
+                self.voice.play(self.source)
+            log.info("%s session opened (guild %s, via %s)", BACKEND_LABEL, self.guild_id, reason)
+            return True
+
+    def _count_session_today(self) -> None:
+        """Gemini free RPD resets midnight Pacific; count sessions per PT day."""
+        try:
+            from zoneinfo import ZoneInfo
+            import datetime
+            day = datetime.datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
+        except Exception:
+            day = time.strftime("%Y-%m-%d", time.gmtime())
+        if day != self._sessions_day:
+            self._sessions_day = day
+            self.sessions_today = 0
+        self.sessions_today += 1
+
+    async def stop_session(self, reason: str = "manual") -> None:
+        """Close the backend session NOW (stops usage), back to silent listening."""
+        async with self._session_lock:
+            self.source.clear()  # stop playback immediately, even mid-sentence
+            if self.session is not None:
+                if self.started_at:
+                    self.total_session_seconds += time.monotonic() - self.started_at
+                await self.session.close()
+                self.session = None
+                self.started_at = None
+                log.info("%s session closed (guild %s, reason %s); silent, zero usage",
+                         BACKEND_LABEL, self.guild_id, reason)
+            if self.gate.session_open:
+                self.gate.session_ended()
+            self._transcript_buffer = ""
+            self.window.close()
+            self.wake.reset()
+
+    async def activate(self, reason: str) -> bool:
+        """Gate-checked activation via /ask or wake word.
+
+        Gemini: if the 30-min window is already open, reuse the same
+        session and just start a new gated turn (no new daily request)."""
+        if VOICE_BACKEND == "gemini" and self.active and self.window.is_open:
+            self.window.begin_turn(time.monotonic())
+            self._transcript_buffer = ""
+            if reason == "wake":
+                self.source.feed(WAKE_BEEP)
+            log.info("Gemini turn %d started in existing window (guild %s, via %s)",
+                     self.window.turns, self.guild_id, reason)
+            return True
+        action = self.gate.ask_command() if reason == "ask" else self.gate.wake_word_heard()
+        if action is not Action.OPEN_SESSION:
+            return self.active
+        ok = await self.start_session(reason)
+        if ok and reason == "wake":
+            self.source.feed(WAKE_BEEP)  # «سمعتك» confirmation tone
+        return ok
+
+    async def hush(self, reason: str = "hush") -> bool:
+        was_active = self.active
+        if self.gate.hush() is Action.CLOSE_SESSION or was_active:
+            await self.stop_session(reason)
+        else:
+            self.source.clear()
+        return was_active
+
+    async def _on_session_audio(self, pcm_24k_mono: bytes) -> None:
+        self.last_output_at = time.monotonic()
+        if VOICE_BACKEND == "gemini":
+            self.window.note_output(self.last_output_at)
+        self.source.feed(qwen_output_to_discord(pcm_24k_mono))
+
+    async def _on_session_event(self, event: dict) -> None:
+        """Spoken «اسكت» hushes immediately; Gemini interruption clears playback."""
+        if event.get("type") == "interrupted":
+            self.source.clear()
+            return
+        if event.get("type") == "turn_complete":
+            if VOICE_BACKEND == "gemini":
+                self.window.note_turn_complete(time.monotonic())
+            return
+        if event.get("type") == "session_resumed":
+            # Resumption reconnect may count as another free-tier request.
+            self._count_session_today()
+            log.info("Gemini session resumed; counting as request (guild %s)", self.guild_id)
+            return
+        if event.get("type") == "go_away":
+            log.info("Gemini GoAway (guild %s, timeLeft=%s); resumption will reconnect",
+                     self.guild_id, event.get("timeLeft"))
+            return
+        text = event.get("text", "") if event.get("type") == "input_transcript" else qwen_input_transcript(event)
+        if not text:
+            return
+        self._transcript_buffer = (self._transcript_buffer + " " + text)[-200:]
+        if contains_phrase(self._transcript_buffer, DEFAULT_HUSH_PHRASES):
+            log.info("Spoken hush heard (guild %s)", self.guild_id)
+            asyncio.create_task(self.hush("spoken-hush"))
+
+    # ------------------------------------------------------------ audio loop
+    async def _feed_wake(self, frame: bytes) -> None:
+        """Local-only wake spotting, ~100 ms chunks. Never transmitted."""
+        if not self.wake.available:
+            return
+        self._wake_buffer.extend(discord_frame_to_qwen(frame))
+        if len(self._wake_buffer) >= 3200:
+            chunk = bytes(self._wake_buffer)
+            self._wake_buffer.clear()
+            heard = await asyncio.get_running_loop().run_in_executor(
+                None, self.wake.feed_pcm16k, chunk
+            )
+            if heard:
+                log.info("Wake word heard (guild %s)", self.guild_id)
+                await self.activate("wake")
+
+    async def _audio_loop(self) -> None:
+        """Every 20 ms while in voice.
+
+        Silent (no session): frames go ONLY to local wake spotting.
+        Gemini window open, between turns: same local-only gating — room
+        conversation is NOT streamed to Gemini and it cannot interject.
+        Gemini turn active / Qwen active: frames stream to the backend.
+        """
+        speech_run_ms = 0.0
+        try:
+            while self.in_voice:
+                frame = self.sink.pop_mixed_frame() if self.sink else b"\x00" * DISCORD_FRAME_BYTES
+                now = time.monotonic()
+                if self.session is not None and self.session.closed.is_set():
+                    await self.stop_session("backend-closed")
+                if self.active and VOICE_BACKEND == "gemini":
+                    reason = self.window.expired_reason(now)
+                    if reason:
+                        await self.stop_session(reason)
+                    elif self.window.should_send_audio(now):
+                        level = rms(frame)
+                        if level >= SPEECH_RMS_THRESHOLD:
+                            self.last_speech_at = now
+                            self.window.note_speech(now)
+                            speech_run_ms += 20
+                            if speech_run_ms >= BARGE_IN_MS and self.source.buffered_bytes > DISCORD_FRAME_BYTES * 5:
+                                self.source.clear()
+                                speech_run_ms = 0.0
+                        else:
+                            speech_run_ms = 0.0
+                        try:
+                            await self.session.send_audio(discord_frame_to_qwen(frame))
+                        except Exception as exc:
+                            log.warning("Gemini send failed (guild %s): %r", self.guild_id, exc)
+                            await self.stop_session("send-error")
+                    else:
+                        # Gated: session window open but not asked — local only.
+                        speech_run_ms = 0.0
+                        await self._feed_wake(frame)
+                elif self.active:  # Qwen: unchanged behaviour
+                    level = rms(frame)
+                    if level >= SPEECH_RMS_THRESHOLD:
+                        self.last_speech_at = now
+                        speech_run_ms += 20
+                        if speech_run_ms >= BARGE_IN_MS and self.source.buffered_bytes > DISCORD_FRAME_BYTES * 5:
+                            self.source.clear()
+                            speech_run_ms = 0.0
+                    else:
+                        speech_run_ms = 0.0
+                    try:
+                        await self.session.send_audio(discord_frame_to_qwen(frame))
+                    except Exception as exc:
+                        log.warning("%s send failed (guild %s): %r", BACKEND_LABEL, self.guild_id, exc)
+                        await self.stop_session("send-error")
+                    if self.active and now - self.last_speech_at > IDLE_TIMEOUT_S \
+                            and now - self.last_output_at > IDLE_TIMEOUT_S:
+                        await self.stop_session(f"idle>{IDLE_TIMEOUT_S:.0f}s")
+                    elif self.active and self.started_at and now - self.started_at > MAX_SESSION_S:
+                        await self.stop_session(f"max>{MAX_SESSION_S:.0f}s")
+                else:
+                    await self._feed_wake(frame)
+                await asyncio.sleep(0.02)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("audio loop stopped for guild %s: %r", self.guild_id, exc)
+        finally:
+            if self.active:
+                await self.stop_session("audio-loop-ended")
+            if self.gate.state is not BotState.OUT_OF_VOICE and not self.in_voice:
+                self.gate.left_voice()
+
+    def status_text(self) -> str:
+        lines = [f"بالروم: {'إيه' if self.in_voice else 'لا'}"]
+        if self.active and self.started_at and VOICE_BACKEND == "gemini":
+            now = time.monotonic()
+            remaining = self.window.remaining_s(now)
+            state_ar = "أسمعك الحين (دور نشط)" if self.window.turn_active else \
+                "النافذة مفتوحة بس البوابة مسكرة — كلام الروم ما يروح لـ Gemini، نادني «يا جيميناي»"
+            lines.append(
+                f"نافذة جلسة Gemini مفتوحة: باقي {remaining / 60:.1f} من {MAX_SESSION_S / 60:.0f} دقيقة، "
+                f"أسئلة هذي الجلسة: {self.window.turns}. {state_ar}. "
+                f"تسكر بعد {SESSION_IDLE_CLOSE_S / 60:.0f} دقائق بدون سؤال أو قول «اسكت»"
+            )
+        elif self.active and self.started_at:
+            elapsed = time.monotonic() - self.started_at
+            lines.append(
+                f"جلسة {BACKEND_LABEL} شغالة من {elapsed:.0f} ثانية "
+                f"(تسكر بعد {IDLE_TIMEOUT_S:.0f}ث صمت أو {MAX_SESSION_S / 60:.0f} دقائق، أو قول «اسكت»)"
+            )
+        elif self.in_voice:
+            if self.wake.available:
+                words = " / ".join(self.wake.detector.wake_words[:2])
+                lines.append(f"ساكت وأسمع كلمة التنبيه محليًا ({words}) — صفر استهلاك من الحصة")
+            else:
+                lines.append(f"ساكت (صفر استهلاك) — التنبيه الصوتي غير مفعّل: {self.wake.reason}؛ استخدم /ask")
+        else:
+            lines.append("برا الروم، والجلسة مسكرة (صفر استهلاك)")
+        total = self.total_session_seconds + (
+            time.monotonic() - self.started_at if self.active and self.started_at else 0.0
+        )
+        if VOICE_BACKEND == "gemini":
+            lines.append(
+                f"الموديل: {self.current_model} (مجاني، بديل: {', '.join(GEMINI_FALLBACKS) or 'لا يوجد'}) — طلبات/جلسات اليوم: {self.sessions_today} "
+                f"(الموديل الأساسي حدّه المنشور {FREE_TPM:,} توكن/دقيقة بدون حد يومي منشور؛ "
+                f"البديل gemini-live-1 حدّه {FREE_RPD}/يوم و{FREE_RPM}/دقيقة. "
+                "الأرقام الفعلية في AI Studio). مجموع زمن النوافذ: "
+                f"{total / 60:.1f} دقيقة من تشغيل البوت"
+            )
+        else:
+            lines.append(
+                f"مجموع جلسات Qwen من تشغيل البوت: {total / 60:.1f} دقيقة "
+                f"(≈{quota_used_percent(total):.2f}% من الحصة المجانية 10 ساعات)"
+            )
+        return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------- bot
+intents = discord.Intents.default()
+intents.message_content = True
+intents.voice_states = True
+
+bot = commands.Bot(command_prefix="!", intents=intents)
+sessions: dict[int, GuildSession] = {}
+_supervisor_task: Optional[asyncio.Task] = None
+
+
+def get_session(guild_id: int) -> GuildSession:
+    return sessions.setdefault(guild_id, GuildSession(guild_id))
+
+
+async def do_join(ctx) -> str:
+    if voice_recv is None:
+        return "مكتبة استقبال الصوت discord-ext-voice-recv غير مثبتة. ثبّت requirements.txt أول."
+    session = get_session(ctx.guild.id)
+    session.notify_channel = getattr(ctx, "channel", None)
+    author_voice = getattr(ctx.author, "voice", None)
+    if author_voice is None or author_voice.channel is None:
+        return "ادخل روم صوتي أول، بعدين اكتب /join"
+    try:
+        await session.connect_to(author_voice.channel)
+    except Exception as exc:
+        return f"ما قدرت أدخل الروم: {exc!r}"
+    wake_note = "نادني «يا جيميناي»" if session.wake.available else "اكتب /ask"
+    return f"أنا معكم بالروم وساكت تمامًا (صفر استهلاك). {wake_note} إذا تبغاني أرد، وقول «اسكت» أو /hush عشان أسكت."
+
+
+async def do_leave(ctx) -> str:
+    session = get_session(ctx.guild.id)
+    await session.leave(manual=True)
+    return f"طلعت من الروم وسكّرت جلسة {BACKEND_LABEL}. الرجوع التلقائي موقوف لين تكتب /join أو يعاد تشغيل البوت."
+
+
+async def do_ask(ctx) -> str:
+    session = get_session(ctx.guild.id)
+    session.notify_channel = getattr(ctx, "channel", None)
+    if not session.in_voice:
+        joined = await do_join(ctx)
+        if not session.in_voice:
+            return joined
+    if session.active and VOICE_BACKEND == "gemini":
+        await session.activate("ask")
+        return ("نفس الجلسة مفتوحة أصلًا، أسمعك الحين بدون جلسة جديدة 🎙️ "
+                f"باقي {session.window.remaining_s(time.monotonic()) / 60:.0f} دقيقة تقريبًا. "
+                "قول «اسكت» أو /hush يسكّر النافذة كلها.")
+    if session.active:
+        return "الجلسة شغالة أصلًا، اسأل على طول. قول «اسكت» أو /hush يسكّرها."
+    if VOICE_BACKEND == "gemini" and not env_or_none("GEMINI_API_KEY"):
+        return "ناقص GEMINI_API_KEY في متغيرات البيئة (شوف README: مفتاح مجاني من AI Studio)."
+    if VOICE_BACKEND == "qwen" and (not env_or_none("QWEN_WORKSPACE_ID") or not env_or_none("DASHSCOPE_API_KEY")):
+        return "ناقص QWEN_WORKSPACE_ID أو DASHSCOPE_API_KEY في متغيرات البيئة (شوف README)."
+    if not await session.activate("ask"):
+        return f"ما قدرت أفتح جلسة {BACKEND_LABEL}. شيّك المفتاح وحدود الخطة المجانية."
+    if VOICE_BACKEND == "gemini":
+        return (
+            "أسمعك الحين 🎙️ اسأل، وبعد جوابي تقدر تناديني «يا جيميناي» لأسئلة ثانية "
+            f"بنفس الجلسة لين {MAX_SESSION_S / 60:.0f} دقيقة. بين الأسئلة كلام الروم ما يروح لـ Gemini. "
+            "قول «اسكت» أو /hush يسكّر النافذة."
+        )
+    return (
+        "أسمعك الحين 🎙️ اسأل سؤالك. "
+        f"بتسكر الجلسة بعد {IDLE_TIMEOUT_S:.0f} ثانية صمت، أو قول «اسكت»."
+    )
+
+
+async def do_hush(ctx) -> str:
+    session = get_session(ctx.guild.id)
+    was_active = await session.hush("hush-command")
+    return "سكّرت الجلسة وسكتّ ✅ ما عاد يستهلك من الحصة، وأسمع كلمة «جيميناي» بس." \
+        if was_active else "أنا ساكت أصلًا والجلسة مسكرة (صفر استهلاك)."
+
+
+async def do_status(ctx) -> str:
+    return get_session(ctx.guild.id).status_text()
+
+
+# ------------------------------------------------------------- auto-rejoin
+async def _supervisor() -> None:
+    """24/7 presence: keep the bot in the configured voice channel.
+
+    Rejoins after disconnects/restarts with exponential backoff. A manual
+    /leave pauses this until /join or restart. Never opens a backend session.
+    """
+    if not CONFIG_GUILD_ID or not CONFIG_VOICE_CHANNEL_ID:
+        log.info("Auto-rejoin disabled (DISCORD_GUILD_ID/DISCORD_VOICE_CHANNEL_ID unset)")
+        return
+    attempt = 0
+    while True:
+        try:
+            session = get_session(CONFIG_GUILD_ID)
+            if session.manual_leave or session.in_voice:
+                attempt = 0
+                await asyncio.sleep(5)
+                continue
+            guild = bot.get_guild(CONFIG_GUILD_ID)
+            channel = guild.get_channel(CONFIG_VOICE_CHANNEL_ID) if guild else None
+            if channel is None:
+                log.warning("Configured voice channel %s not found; retrying", CONFIG_VOICE_CHANNEL_ID)
+                await asyncio.sleep(backoff_delay(attempt))
+                attempt += 1
+                continue
+            if CONFIG_TEXT_CHANNEL_ID and session.notify_channel is None:
+                session.notify_channel = guild.get_channel(CONFIG_TEXT_CHANNEL_ID)
+            await session.connect_to(channel)
+            attempt = 0
+            log.info("Auto-joined configured voice channel %s (silent)", channel.id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            delay = backoff_delay(attempt)
+            log.warning("Auto-rejoin failed (%r); retry in %.0fs", exc, delay)
+            attempt += 1
+            await asyncio.sleep(delay)
+            continue
+        await asyncio.sleep(5)
+
+
+@bot.event
+async def on_voice_state_update(member, before, after) -> None:
+    """If the bot itself gets disconnected/moved out, close the session at once;
+    the supervisor will bring it back (silent) unless /leave was used."""
+    if bot.user is None or member.id != bot.user.id:
+        return
+    session = get_session(member.guild.id)
+    if before.channel is not None and after.channel is None:
+        if session.active:
+            await session.stop_session("disconnected")
+        session.gate.left_voice()
+        log.info("Bot disconnected from voice (guild %s)", member.guild.id)
+
+
+# Slash commands -------------------------------------------------------------
+@bot.tree.command(name="join", description="يدخل جيميناي رومك الصوتي ويسكت")
+async def slash_join(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    await interaction.followup.send(await do_join(interaction))
+
+
+@bot.tree.command(name="leave", description="يطلع جيميناي من الروم ويسكر الجلسة")
+async def slash_leave(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    await interaction.followup.send(await do_leave(interaction))
+
+
+@bot.tree.command(name="ask", description="يفتح الجلسة ويسمع سؤالك")
+async def slash_ask(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    await interaction.followup.send(await do_ask(interaction))
+
+
+@bot.tree.command(name="hush", description="يسكر الجلسة فورًا ويسكت")
+async def slash_hush(interaction: discord.Interaction) -> None:
+    await interaction.response.defer()
+    await interaction.followup.send(await do_hush(interaction))
+
+
+@bot.tree.command(name="status", description="حالة جيميناي واستهلاك الجلسات")
+async def slash_status(interaction: discord.Interaction) -> None:
+    await interaction.response.send_message(await do_status(interaction))
+
+
+# Text commands (!join ...) ---------------------------------------------------
+@bot.command(name="join")
+async def text_join(ctx: commands.Context) -> None:
+    await ctx.send(await do_join(ctx))
+
+
+@bot.command(name="leave")
+async def text_leave(ctx: commands.Context) -> None:
+    await ctx.send(await do_leave(ctx))
+
+
+@bot.command(name="ask")
+async def text_ask(ctx: commands.Context) -> None:
+    await ctx.send(await do_ask(ctx))
+
+
+@bot.command(name="hush")
+async def text_hush(ctx: commands.Context) -> None:
+    await ctx.send(await do_hush(ctx))
+
+
+@bot.command(name="status")
+async def text_status(ctx: commands.Context) -> None:
+    await ctx.send(await do_status(ctx))
+
+
+@bot.event
+async def on_ready() -> None:
+    global _supervisor_task
+    try:
+        await bot.tree.sync()
+    except Exception as exc:
+        log.warning("slash sync failed: %s", exc)
+    if _supervisor_task is None or _supervisor_task.done():
+        _supervisor_task = asyncio.create_task(_supervisor())
+    log.info("Logged in as %s (backend=%s, voice_recv=%s)", bot.user, VOICE_BACKEND, voice_recv is not None)
+
+
+def _health_server() -> None:
+    port = int(os.environ.get("PORT", "0") or 0)
+    if not port:
+        return
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"geminai ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def log_message(self, *args):
+            pass
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+
+def main() -> None:
+    import threading
+    threading.Thread(target=_health_server, daemon=True).start()
+    token = env_or_none("DISCORD_TOKEN")
+    if not token:
+        raise SystemExit("DISCORD_TOKEN غير موجود في متغيرات البيئة (شوف README و .env.example)")
+    bot.run(token)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,3 @@
+# Optional: offline Arabic wake-word spotting («جيميناي / يا جيميناي») via Vosk.
+# Without this (or without the Arabic model) the bot still works with /ask.
+vosk>=0.3.45
