@@ -433,6 +433,30 @@ def _beep_pcm(freq: float = 880.0, ms: int = 140) -> bytes:
 
 WAKE_BEEP = _beep_pcm()
 
+# Spoken wake acknowledgement «إيه، معك» (~0.8 s, male voice), pregenerated
+# as raw Discord-format PCM (48 kHz stereo PCM16) in wake_ack.pcm beside
+# this file, so Essam hears the bot heard him instead of just a beep.
+# Played immediately on wake activation; the gate stays open for his
+# question. Missing/corrupt file falls back to the beep.
+WAKE_ACK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wake_ack.pcm")
+
+
+def _load_wake_ack(path: str = WAKE_ACK_PATH) -> bytes:
+    try:
+        with open(path, "rb") as fh:
+            pcm = fh.read()
+    except OSError:
+        log.warning("wake_ack.pcm not found; wake acknowledgement falls back to beep")
+        return WAKE_BEEP
+    # Sanity: whole stereo PCM16 frames, 0.1-2 s. Anything else -> beep.
+    if len(pcm) % 4 or not (48000 * 4 * 0.1 <= len(pcm) <= 48000 * 4 * 2):
+        log.warning("wake_ack.pcm invalid size %d; falling back to beep", len(pcm))
+        return WAKE_BEEP
+    return pcm
+
+
+WAKE_ACK = _load_wake_ack()
+
 
 # ---------------------------------------------------------------- playback
 class StreamingAudioSource(discord.AudioSource):
@@ -773,7 +797,7 @@ class GuildSession:
             self.window.begin_turn(time.monotonic())
             self._transcript_buffer = ""
             if reason == "wake":
-                self.source.feed(WAKE_BEEP)
+                self.source.feed(WAKE_ACK)  # «إيه، معك»
             log.info("Gemini turn %d started in existing window (guild %s, via %s)",
                      self.window.turns, self.guild_id, reason)
             return True
@@ -782,7 +806,7 @@ class GuildSession:
             return self.active
         ok = await self.start_session(reason)
         if ok and reason == "wake":
-            self.source.feed(WAKE_BEEP)  # «سمعتك» confirmation tone
+            self.source.feed(WAKE_ACK)  # «إيه، معك» spoken ack
         return ok
 
     async def hush(self, reason: str = "hush") -> bool:

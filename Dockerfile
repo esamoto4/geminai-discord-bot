@@ -15,5 +15,6 @@ RUN curl -L -o /tmp/kws.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/d
    decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx \
    joiner-epoch-12-avg-2-chunk-16-left-64.onnx
 COPY *.py ./
+COPY wake_ack.pcm ./
 ENV SHERPA_KWS_MODEL_PATH=/app/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01 VOICE_BACKEND=gemini PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2
 CMD ["python", "bot.py"]
