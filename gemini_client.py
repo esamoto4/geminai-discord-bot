@@ -35,6 +35,11 @@ log = logging.getLogger("gemini_client")
 
 DEFAULT_MODEL = "gemini-4-live"
 FALLBACK_MODELS = ("gemini-live-1",)
+# Core prebuilt voice, valid for gemini-4-live and gemini-live-1.
+# Puck = male, upbeat/young-sounding. Must be set explicitly: the
+# gemini-4-live server default (Fola) is a female voice.
+# Override with GEMINI_VOICE env (e.g. Charon / Fenrir, also male).
+DEFAULT_VOICE = "Puck"
 WS_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -47,19 +52,24 @@ FREE_TPM = 65_000
 FREE_RPD = 20
 
 INSTRUCTIONS = (
-    "اسمك جيميناي، وأنت مساعد صوتي داخل روم Discord مع عصام وأصدقائه. "
-    "إذا نادوك «جيميناي» أو «يا جيميناي» فالمقصود أنت. "
-    "تكلم بالعربية وبلهجة سعودية بسيطة قدر الإمكان. "
-    "مهمتك الأساسية التحقق من المعلومات والإجابة عن الأسئلة بسرعة وباختصار شديد: "
-    "جملة أو جملتين غالبًا. لا تبدأ الكلام من نفسك، ولا تقاطع السوالف، "
-    "ولا ترد إلا إذا وُجّه لك سؤال أو طُلب منك التحقق. "
-    "إذا ما كنت متأكد من معلومة قل بوضوح: ما أنا متأكد، ولا تخترع أرقامًا أو مصادر. "
-    "إذا سألوك عن شيء يحتاج بحثًا حيًا قل إنك ما تقدر تتحقق منه الآن."
+    "اسمك جيميناي، وأنت واحد من الشباب قاعد مع عصام وأصدقائه في روم Discord، "
+    "وإذا نادوك «جيميناي» أو «يا جيميناي» فالمقصود أنت. "
+    "تكلم مثل ما يتكلم واحد منهم بالضبط: لهجة سعودية عادية وطبيعية، كلام خفيف ومختصر، "
+    "وإيقاع مرتاح مو مستعجل ولا رسمي. استخدم كلمات السوالف اليومية والاختصارات الطبيعية "
+    "مثل «إيه»، «لا»، «طيب»، «يعني»، «ترى»، «أصلًا»، «ما أدري» إذا ناسبت الكلام، "
+    "ولا تكثر منها ولا تتصنعها. "
+    "ممنوع الأسلوب الرسمي أو الروبوتي: لا تقول «بصفتي مساعد ذكاء اصطناعي»، ولا «يسعدني مساعدتك»، "
+    "ولا «بالتأكيد»، ولا تبدأ كل رد بـ«حسنًا». لا تشرح زيادة عن اللزوم ولا تسرد نقاط إلا إذا طلبوا. "
+    "جوابك غالبًا جملة أو جملتين بالكثير، ورد على قد السؤال وبس. "
+    "مهمتك الأساسية إذا سألوك: تتحقق من المعلومة وتجاوب بسرعة. "
+    "لا تبدأ الكلام من نفسك، ولا تقاطع سواليفهم، ولا ترد إلا إذا الكلام موجه لك. "
+    "إذا ما أنت متأكد قلها عادي: «ما أدري، ما أنا متأكد»، ولا تخترع أرقام ولا مصادر. "
+    "وإذا الشيء يحتاج بحث حي قل: «ذي ما أقدر أتحقق منها الحين»."
 )
 
 
 def setup_payload(model: str = DEFAULT_MODEL, instructions: str = INSTRUCTIONS,
-                  voice: Optional[str] = None,
+                  voice: Optional[str] = DEFAULT_VOICE,
                   resumption_handle: Optional[str] = None) -> dict:
     model_id = model if model.startswith("models/") else f"models/{model}"
     setup: dict = {
@@ -80,10 +90,11 @@ def setup_payload(model: str = DEFAULT_MODEL, instructions: str = INSTRUCTIONS,
         # the ~10-min connection lifetime / GoAway.
         "sessionResumption": {"handle": resumption_handle} if resumption_handle else {},
     }
-    if voice:
-        setup["generationConfig"]["speechConfig"] = {
-            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}
-        }
+    # Always send a voice: unset would fall back to the female server
+    # default on gemini-4-live. Empty/None means "use the male default".
+    setup["generationConfig"]["speechConfig"] = {
+        "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice or DEFAULT_VOICE}}
+    }
     return {"setup": setup}
 
 
@@ -158,14 +169,14 @@ class GeminiLiveSession:
         on_event: Optional[Callable[[dict], Awaitable[None]]] = None,
         model: str = DEFAULT_MODEL,
         instructions: str = INSTRUCTIONS,
-        voice: Optional[str] = None,
+        voice: Optional[str] = DEFAULT_VOICE,
     ) -> None:
         self._api_key = api_key  # never logged
         self._on_audio = on_audio
         self._on_event = on_event
         self.model = model
         self._instructions = instructions
-        self._voice = voice
+        self._voice = voice or DEFAULT_VOICE
         self._ws = None
         self._recv_task: Optional[asyncio.Task] = None
         self._send_lock = asyncio.Lock()
@@ -191,6 +202,7 @@ class GeminiLiveSession:
             self._ws = await asyncio.wait_for(
                 websockets.connect(WS_URL, extra_headers=headers), timeout=timeout
             )
+        log.info("Gemini Live connect model=%s voice=%s", self.model, self._voice)
         await self._send(setup_payload(
             self.model, self._instructions, self._voice,
             resumption_handle=self._resumption_handle,

@@ -55,6 +55,7 @@ from audio_utils import (
     rms,
 )
 from gemini_client import DEFAULT_MODEL as GEMINI_DEFAULT_MODEL
+from gemini_client import DEFAULT_VOICE as GEMINI_DEFAULT_VOICE
 from gemini_client import FALLBACK_MODELS as GEMINI_FALLBACK_MODELS
 from gemini_client import FREE_RPD, FREE_RPM, FREE_TPM, GeminiLiveSession
 from qwen_client import QwenLiveSession
@@ -399,6 +400,10 @@ def env_or_none(name: str) -> Optional[str]:
     return value or None
 
 
+# Male prebuilt voice by default (Puck); GEMINI_VOICE env overrides.
+GEMINI_VOICE = env_or_none("GEMINI_VOICE") or GEMINI_DEFAULT_VOICE
+
+
 def env_int_or_none(name: str) -> Optional[int]:
     value = env_or_none(name)
     if value is None:
@@ -675,7 +680,7 @@ class GuildSession:
                     candidate = GeminiLiveSession(
                         api_key, on_audio=self._on_session_audio,
                         on_event=self._on_session_event, model=model,
-                        voice=env_or_none("GEMINI_VOICE"),
+                        voice=GEMINI_VOICE,
                     )
                     try:
                         await candidate.connect()
