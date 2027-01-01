@@ -5,11 +5,12 @@ only in RAM on the host running the bot (sherpa-onnx keyword spotting, fully
 offline). Nothing is recorded, stored, or transmitted anywhere until the
 wake word (or /ask) opens a backend session.
 
-The spoken phrase stays Arabic («يا جيميناي / جيميناي»); the detector is the
+The spoken phrase stays Arabic («يا محمود / محمود», old «يا جيميناي» still
+works as a secondary wake name); the detector is the
 tiny English GigaSpeech KWS model (~5 MB int8, vs ~318 MB for the old Vosk
 Arabic model that OOM-killed the bot on Render Free 512 MB), so the keyword
 list approximates the Arabic pronunciation with English BPE tokens
-(GEMINI / GEMINAI / JEMINAI ...). Accuracy for Arabic-accented speech is
+(MAHMOUD / MAHMUD ... plus GEMINI / GEMINAI / JEMINAI). Accuracy for Arabic-accented speech is
 therefore not guaranteed; /ask always remains as fallback.
 """
 from __future__ import annotations
@@ -26,7 +27,12 @@ from typing import Callable, Iterable, Optional
 
 log = logging.getLogger("wake_word")
 
-DEFAULT_WAKE_WORDS = ("جيميناي", "يا جيميناي", "جمناي", "يا جمناي", "جيميني", "يا جيميني")
+DEFAULT_WAKE_WORDS = (
+    # Primary name (2027-01-01 rename): محمود.
+    "محمود", "يا محمود", "محمودي", "يا محمودي",
+    # Secondary: old name still wakes him.
+    "جيميناي", "يا جيميناي", "جمناي", "يا جمناي", "جيميني", "يا جيميني",
+)
 DEFAULT_HUSH_PHRASES = ("اسكت", "اسكتي", "سكّت", "وقف كلام")
 
 _DIACRITICS = re.compile(r"[ً-ٰٟـ]")
@@ -109,7 +115,29 @@ class WakeWordDetector:
 # Offline Arabic-TTS sweep (33 degraded positives / 37 negatives):
 # 3.0/0.12 = 25/33 pos, 5 false; near+core 5.0/0.05+replay = 29/33 pos,
 # 7 false (mostly «يا جماعة...جيم»-like speech). Accepted tradeoff.
+# 2027-01-01 rename: primary wake name is now «محمود» (mah-MOOD); its
+# variants come first below, all tokens verified in tokens.txt
+# (▁MA/H/MO/▁MO/U/D/O/A/E/▁MU/▁ME). Old جيميناي variants stay as
+# secondary so the old call still works.
 DEFAULT_KEYWORDS = (
+    # --- محمود primary: MAHMOUD / MAHMUD / MAHMOOD + near/slurred ---
+    ("MAHMOUD", "▁MA H MO U D"),
+    ("YA_MAHMOUD", "▁ Y A ▁MA H MO U D"),
+    ("MAHMUD", "▁MA H M U D"),
+    ("YA_MAHMUD", "▁ Y A ▁MA H M U D"),
+    ("MAHMOOD", "▁MA H MO O D"),
+    ("YA_MAHMOOD", "▁ Y A ▁MA H MO O D"),
+    ("MAHMOUD_SPLIT", "▁MA H M O U D"),
+    ("YA_MAHMOUD_SPLIT", "▁ Y A ▁MA H M O U D"),
+    ("MAMOUD", "▁MA MO U D"), ("YA_MAMOUD", "▁ Y A ▁MA MO U D"),
+    ("MEHMOUD", "▁ME H MO U D"), ("YA_MEHMOUD", "▁ Y A ▁ME H MO U D"),
+    ("MOHMOUD", "▁MO H MO U D"), ("YA_MOHMOUD", "▁ Y A ▁MO H MO U D"),
+    ("MUHMOUD", "▁MU H MO U D"), ("YA_MUHMOUD", "▁ Y A ▁MU H MO U D"),
+    ("MAHMOUDI", "▁MA H MO U D I"), ("YA_MAHMOUDI", "▁ Y A ▁MA H MO U D I"),
+    ("MAHMOUD_A", "▁MA H MO U D A"), ("MAHMOUD_E", "▁MA H MO U D E"),
+    ("YAMAHMOUD", "▁ Y A MA H MO U D"),
+    ("MAHMO", "▁MA H MO"), ("YA_MAHMO", "▁ Y A ▁MA H MO"),
+    # --- جيميناي secondary (old name, still wakes) ---
     ("GEMINI", "▁G E M IN I"),
     ("YA_GEMINI", "▁ Y A ▁G E M IN I"),
     ("GEMINAI", "▁G E M IN A I"),
@@ -206,7 +234,7 @@ def _keywords_file(score: float, threshold: float) -> str:
     Per-line :score/#threshold override the spotter-wide defaults in
     sherpa-onnx, so the env values must be baked into the lines themselves
     or WAKE_KEYWORDS_* would silently do nothing (the old bug)."""
-    fd, path = tempfile.mkstemp(prefix="geminai-keywords-", suffix=".txt")
+    fd, path = tempfile.mkstemp(prefix="mahmoud-keywords-", suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write("\n".join(_keyword_lines(score, threshold)) + "\n")
     return path
@@ -343,7 +371,7 @@ class SherpaWakeListener:
         self.stats["last_trigger_at"] = time.monotonic()
         log.info("sherpa KWS heard keyword %s", heard)
         # Reuse the transcript detector purely for its cooldown guard.
-        phrase = "جيميناي" if "جيميناي" in self.detector.wake_words else self.detector.wake_words[0]
+        phrase = "محمود" if "محمود" in self.detector.wake_words else self.detector.wake_words[0]
         return self.detector.feed_transcript(phrase)
 
     # ------------------------------------------------ segment replay pass
