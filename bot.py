@@ -968,6 +968,30 @@ def get_session(guild_id: int) -> GuildSession:
     return sessions.setdefault(guild_id, GuildSession(guild_id))
 
 
+# Discord rejected the bot *username* "Gemini" (application name invalid),
+# so the account stays "Geminai"; the per-guild nickname is what members
+# actually see in the server, so display "Gemini" there instead.
+GUILD_NICKNAME = "Gemini"
+
+
+async def ensure_guild_nickname(guild) -> None:
+    """Set the bot's nickname in ``guild`` to "Gemini" if it differs.
+
+    Best-effort only: a missing member object or missing Manage Nicknames
+    permission must never break joining/ready handling.
+    """
+    try:
+        me = getattr(guild, "me", None)
+        if me is None or getattr(me, "nick", None) == GUILD_NICKNAME:
+            return
+        await me.edit(nick=GUILD_NICKNAME)
+        log.info("Set guild nickname to %r (guild %s)",
+                 GUILD_NICKNAME, getattr(guild, "id", "?"))
+    except Exception as exc:
+        log.warning("Could not set guild nickname to %r (guild %s): %r",
+                    GUILD_NICKNAME, getattr(guild, "id", "?"), exc)
+
+
 async def do_join(ctx) -> str:
     if voice_recv is None:
         return "مكتبة استقبال الصوت discord-ext-voice-recv غير مثبتة. ثبّت requirements.txt أول."
@@ -981,6 +1005,7 @@ async def do_join(ctx) -> str:
         await session.connect_to(author_voice.channel)
     except Exception as exc:
         return f"ما قدرت أدخل الروم: {exc!r}"
+    await ensure_guild_nickname(ctx.guild)
     wake_note = "نادني «يا جيميناي»" if session.wake.available else "اكتب /ask"
     return f"أنا معكم بالروم وساكت تمامًا (صفر استهلاك). {wake_note} إذا تبغاني أرد، وقول «اسكت» أو /hush عشان أسكت."
 
@@ -1146,8 +1171,15 @@ async def text_status(ctx: commands.Context) -> None:
 
 
 @bot.event
+async def on_guild_join(guild) -> None:
+    await ensure_guild_nickname(guild)
+
+
+@bot.event
 async def on_ready() -> None:
     global _supervisor_task
+    for guild in bot.guilds:
+        await ensure_guild_nickname(guild)
     try:
         await bot.tree.sync()
     except Exception as exc:
