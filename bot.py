@@ -503,6 +503,29 @@ if voice_recv is not None:
                 if len(buf) > cap:
                     del buf[: len(buf) - cap]
 
+        def pop_user_frames(self) -> dict:
+            """One 20 ms frame per speaking user (unmixed, for wake KWS).
+
+            Wake detection on the mixed frame dilutes the caller when
+            friends talk over him; per-user streams (shared spotter model,
+            one light stream each) keep his voice clean."""
+            out = {}
+            with self.lock:
+                for user_id in [uid for uid, b in self.buffers.items() if not b]:
+                    del self.buffers[user_id]
+                for user_id, buf in self.buffers.items():
+                    if len(buf) >= DISCORD_FRAME_BYTES:
+                        out[user_id] = bytes(buf[:DISCORD_FRAME_BYTES])
+                        del buf[:DISCORD_FRAME_BYTES]
+                    elif buf:
+                        out[user_id] = bytes(buf) + b"\x00" * (DISCORD_FRAME_BYTES - len(buf))
+                        buf.clear()
+            return out
+
+        def backlog_frames(self) -> int:
+            with self.lock:
+                return max((len(b) // DISCORD_FRAME_BYTES for b in self.buffers.values()), default=0)
+
         def pop_mixed_frame(self) -> bytes:
             frames = []
             with self.lock:
@@ -549,8 +572,9 @@ class GuildSession:
         self.manual_leave = False
         self.desired_channel_id: Optional[int] = None
         self.notify_channel = None  # last text channel used for commands
-        self.wake = create_wake_listener()
-        self._wake_buffer = bytearray()
+        self.wake = create_wake_listener()  # template/status; per-user below
+        self._wake_by_user: dict = {}
+        self._wake_buffers: dict = {}
         self._transcript_buffer = ""
         self.current_model = GEMINI_LIVE_MODEL
         self.window = SessionWindow(
@@ -795,27 +819,47 @@ class GuildSession:
             asyncio.create_task(self.hush("spoken-hush"))
 
     # ------------------------------------------------------------ audio loop
-    async def _feed_wake(self, frame: bytes) -> None:
-        """Local-only wake spotting, ~50 ms chunks. Never transmitted.
+    def _wake_for(self, user_id):
+        """Per-user wake listener (shared model, own stream+AGC+segment).
 
-        Smaller chunks = lower trigger latency and the executor call
-        blocks the audio loop for less time per chunk; the sherpa stream
-        itself is continuous (never reset between chunks), so no context
-        is lost at chunk boundaries."""
+        Capped at 4 concurrent speakers to bound CPU on Render Free;
+        least-recently-created listener is evicted beyond that."""
+        listener = self._wake_by_user.get(user_id)
+        if listener is None:
+            if len(self._wake_by_user) >= 4:
+                oldest = next(iter(self._wake_by_user))
+                del self._wake_by_user[oldest]
+                self._wake_buffers.pop(oldest, None)
+            listener = create_wake_listener()
+            self._wake_by_user[user_id] = listener
+        return listener
+
+    async def _feed_wake(self, frame: bytes, user_id=None) -> None:
+        """Local-only wake spotting, ~50 ms chunks. Never transmitted."""
         if not self.wake.available:
             return
-        self._wake_buffer.extend(discord_frame_to_qwen(frame))
-        if len(self._wake_buffer) > 32000:  # ~1 s cap if the executor stalls
-            del self._wake_buffer[: len(self._wake_buffer) - 32000]
-        if len(self._wake_buffer) >= 1600:  # 50 ms at 16 kHz mono PCM16
-            chunk = bytes(self._wake_buffer)
-            self._wake_buffer.clear()
+        listener = self._wake_for(user_id)
+        buf = self._wake_buffers.setdefault(user_id, bytearray())
+        buf.extend(discord_frame_to_qwen(frame))
+        if len(buf) > 32000:  # ~1 s cap if the executor stalls
+            del buf[: len(buf) - 32000]
+        if len(buf) >= 1600:  # 50 ms at 16 kHz mono PCM16
+            chunk = bytes(buf)
+            buf.clear()
             heard = await asyncio.get_running_loop().run_in_executor(
-                None, self.wake.feed_pcm16k, chunk
+                None, listener.feed_pcm16k, chunk
             )
             if heard:
-                log.info("Wake word heard (guild %s)", self.guild_id)
+                log.info("Wake word heard (guild %s, user %s)", self.guild_id, user_id)
                 await self.activate("wake")
+
+    async def _feed_wake_silence(self) -> None:
+        """Feed silence only to listeners mid-segment so VAD replay can
+        close the segment (Discord sends no frames while nobody speaks);
+        idle listeners cost no CPU."""
+        for uid, listener in list(self._wake_by_user.items()):
+            if getattr(listener, "_seg", None):
+                await self._feed_wake(b"\x00" * DISCORD_FRAME_BYTES, uid)
 
     async def _audio_loop(self) -> None:
         """Every 20 ms while in voice.
@@ -828,7 +872,9 @@ class GuildSession:
         speech_run_ms = 0.0
         try:
             while self.in_voice:
-                frame = self.sink.pop_mixed_frame() if self.sink else b"\x00" * DISCORD_FRAME_BYTES
+                user_frames = self.sink.pop_user_frames() if self.sink else {}
+                frame = (mix_stereo_frames(list(user_frames.values()))
+                         if user_frames else b"\x00" * DISCORD_FRAME_BYTES)
                 now = time.monotonic()
                 if self.session is not None and self.session.closed.is_set():
                     await self.stop_session("backend-closed")
@@ -855,7 +901,10 @@ class GuildSession:
                     else:
                         # Gated: session window open but not asked — local only.
                         speech_run_ms = 0.0
-                        await self._feed_wake(frame)
+                        for uid, uframe in user_frames.items():
+                            await self._feed_wake(uframe, uid)
+                        if not user_frames:
+                            await self._feed_wake_silence()
                 elif self.active:  # Qwen: unchanged behaviour
                     level = rms(frame)
                     if level >= SPEECH_RMS_THRESHOLD:
@@ -877,8 +926,15 @@ class GuildSession:
                     elif self.active and self.started_at and now - self.started_at > MAX_SESSION_S:
                         await self.stop_session(f"max>{MAX_SESSION_S:.0f}s")
                 else:
-                    await self._feed_wake(frame)
-                await asyncio.sleep(0.02)
+                    for uid, uframe in user_frames.items():
+                        await self._feed_wake(uframe, uid)
+                    if not user_frames:
+                        await self._feed_wake_silence()
+                # Drain backlog (executor/KWS slower than realtime on
+                # 0.1 CPU) instead of sleeping and letting the sink cap
+                # truncate the start of the wake phrase.
+                if not (self.sink and self.sink.backlog_frames() > 2):
+                    await asyncio.sleep(0.02)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -892,7 +948,15 @@ class GuildSession:
     def _wake_status_line(self) -> str:
         if not self.wake.available:
             return f"كلمة التنبيه: غير مفعّلة ({self.wake.reason})"
-        st = getattr(self.wake, "stats", {})
+        listeners = list(self._wake_by_user.values()) or [self.wake]
+        st = {
+            "seconds_fed": sum(getattr(l, "stats", {}).get("seconds_fed", 0) for l in listeners),
+            "triggers": sum(getattr(l, "stats", {}).get("triggers", 0) for l in listeners),
+            "replay_checks": sum(getattr(l, "stats", {}).get("replay_checks", 0) for l in listeners),
+            "gain": max((getattr(l, "stats", {}).get("gain", 1.0) for l in listeners), default=1.0),
+            "last_trigger_at": max((getattr(l, "stats", {}).get("last_trigger_at") or 0 for l in listeners), default=0) or None,
+            "last_keyword": next((l.stats["last_keyword"] for l in listeners if getattr(l, "stats", {}).get("last_keyword")), ""),
+        }
         last = st.get("last_trigger_at")
         ago = f"قبل {time.monotonic() - last:.0f}ث" if last else "ما تنبّهت بعد"
         return (

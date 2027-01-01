@@ -101,10 +101,14 @@ class WakeWordDetector:
 # from the same token inventory (all tokens verified present in tokens.txt)
 # to cover how Arabic «(يا) جيميناي» (jee-mee-NAY) actually lands in an
 # English acoustic model: JEEMINAI / JIMINAI / JEMENAI / GEEMINAI / ...NAY.
-# Live 2027-01-01: /ask worked but «يا جيميناي» never triggered at
-# score 2.0 / threshold 0.25, so defaults are now score 3.0 / threshold
-# 0.12 (env-tunable, see _keyword_lines). Arabic-TTS tests showed no false
-# wakes on Arabic/English negatives or silence at these settings.
+# Live 2027-01-01: even score 3.0 / threshold 0.12 needed ~6 calls.
+# Essam explicitly prefers sensitivity over false-wake avoidance ("respond
+# to close/nearby words too"), so defaults are score 5.0 / threshold 0.05
+# with near/slurred variants (جيميني/جمناي/جيمين/ياجيميناي merged, truncated
+# cores) plus a VAD segment-replay second pass (see SherpaWakeListener).
+# Offline Arabic-TTS sweep (33 degraded positives / 37 negatives):
+# 3.0/0.12 = 25/33 pos, 5 false; near+core 5.0/0.05+replay = 29/33 pos,
+# 7 false (mostly «يا جماعة...جيم»-like speech). Accepted tradeoff.
 DEFAULT_KEYWORDS = (
     ("GEMINI", "▁G E M IN I"),
     ("YA_GEMINI", "▁ Y A ▁G E M IN I"),
@@ -126,10 +130,34 @@ DEFAULT_KEYWORDS = (
     ("YA_JEMINAY", "▁ Y A ▁JE M IN A Y"),
     ("JIMINI", "▁JE I M IN I"),
     ("YA_JIMINI", "▁ Y A ▁JE I M IN I"),
+    # Near / slurred forms Essam asked to accept: جيمين (truncated),
+    # جمناي (dropped vowel), جماناي, merged ياجيميناي, final -ay/-e/-a.
+    ("JEMIN", "▁JE M IN"), ("YA_JEMIN", "▁ Y A ▁JE M IN"),
+    ("GEMIN", "▁G E M IN"), ("YA_GEMIN", "▁ Y A ▁G E M IN"),
+    ("JEMNAI", "▁JE M N A I"), ("YA_JEMNAI", "▁ Y A ▁JE M N A I"),
+    ("JIMNAI", "▁JE I M N A I"), ("YA_JIMNAI", "▁ Y A ▁JE I M N A I"),
+    ("JAMINAI", "▁JA M IN A I"), ("YA_JAMINAI", "▁ Y A ▁JA M IN A I"),
+    ("JEMANAI", "▁JE MA N A I"), ("YA_JEMANAI", "▁ Y A ▁JE MA N A I"),
+    ("JIMANAI", "▁JE I MA N A I"), ("YA_JIMANAI", "▁ Y A ▁JE I MA N A I"),
+    ("GEMINAY", "▁G E M IN A Y"), ("YA_GEMINAY", "▁ Y A ▁G E M IN A Y"),
+    ("JEEMINAY", "▁JE E M IN A Y"), ("YA_JEEMINAY", "▁ Y A ▁JE E M IN A Y"),
+    ("JEMINE", "▁JE M IN E"), ("YA_JEMINE", "▁ Y A ▁JE M IN E"),
+    ("JEMINA", "▁JE M IN A"), ("YA_JEMINA", "▁ Y A ▁JE M IN A"),
+    ("YAJEMINAI", "▁ Y A J E M IN A I"), ("YAJEMINI", "▁ Y A J E M IN I"),
+    ("YAGEMINAI", "▁ Y A G E M IN A I"),
+    ("JEMINIA", "▁JE M IN IA"), ("YA_JEMINIA", "▁ Y A ▁JE M IN IA"),
+    ("JEEMINI", "▁JE E M IN I"), ("YA_JEEMINI", "▁ Y A ▁JE E M IN I"),
+    ("GEEMINI", "▁G E E M IN I"), ("YA_GEEMINI", "▁ Y A ▁G E E M IN I"),
+    ("JEMENI", "▁JE ME N I"), ("YA_JEMENI", "▁ Y A ▁JE ME N I"),
+    ("JEMENAY", "▁JE ME N A Y"), ("YA_JEMENAY", "▁ Y A ▁JE ME N A Y"),
+    # Split-syllable / truncated cores (jee-mi-nay, mi-nay).
+    ("JEMINAI_SPLIT", "▁JE M I N A I"), ("YA_JEMINAI_SPLIT", "▁ Y A ▁JE M I N A I"),
+    ("JIMINAI_SPLIT", "▁JE I M I N A I"), ("GEMINAI_SPLIT", "▁G E M I N A I"),
+    ("JEMINAY_SPLIT", "▁JE M I N A Y"), ("JEEMINAI_SPLIT", "▁JE E M I N A I"),
 )
 
-DEFAULT_KEYWORDS_SCORE = 3.0
-DEFAULT_KEYWORDS_THRESHOLD = 0.12
+DEFAULT_KEYWORDS_SCORE = 5.0
+DEFAULT_KEYWORDS_THRESHOLD = 0.05
 
 
 def _env_float(name: str, default: float) -> float:
@@ -200,10 +228,10 @@ def _get_spotter(model_path: str, keywords_file: Optional[str]):
             joiner=os.path.join(model_path, _MODEL_FILES["joiner"]),
             keywords_file=keywords_file or _keywords_file(score, threshold),
             num_threads=1,  # Render Free is 0.1 CPU; more threads only add RAM
-            max_active_paths=4,
+            max_active_paths=8,  # ~70 near variants compete in beam
             keywords_score=score,
             keywords_threshold=threshold,
-            num_trailing_blanks=2,  # keywords overlap (GEMINAI inside YA GEMINAI)
+            num_trailing_blanks=1,  # trigger even if he keeps talking after the name
             provider="cpu",
         )
         _SPOTTERS[cache_key] = spotter
@@ -242,8 +270,23 @@ class SherpaWakeListener:
             "last_trigger_at": None,  # time.monotonic()
             "last_peak": 0.0,
             "gain": 1.0,
+            "replay_checks": 0,
+            "replay_triggers": 0,
         }
         self._gain = 1.0
+        # VAD segment-replay second pass: buffer one speech segment in RAM,
+        # and when it ends without a streaming trigger, replay it once
+        # through a fresh stream, whole-segment level-normalized with
+        # silence padding. Catches calls the streaming pass missed due to
+        # quiet/clipped onset or preceding room speech. Local only, no
+        # quota; rate-limited so continuous room talk cannot pin the
+        # 0.1-CPU host (WAKE_REPLAY=0 disables).
+        self._replay_enabled = os.environ.get("WAKE_REPLAY", "1") != "0"
+        self._seg: list = []          # raw floats of current segment
+        self._pre: list = []          # 300 ms pre-roll ring (raw floats)
+        self._seg_silence_s = 0.0
+        self._seg_had_trigger = False
+        self._last_replay_at = 0.0
         if not model_path:
             self.reason = "SHERPA_KWS_MODEL_PATH غير مضبوط"
             return
@@ -272,8 +315,8 @@ class SherpaWakeListener:
             return False
         samples = array("h")
         samples.frombytes(pcm_16k_mono[: len(pcm_16k_mono) - (len(pcm_16k_mono) % 2)])
-        floats = [s / 32768.0 for s in samples]
-        floats = self._apply_agc(floats)
+        raw = [s / 32768.0 for s in samples]
+        floats = self._apply_agc(list(raw))
         self.stats["chunks_fed"] += 1
         self.stats["seconds_fed"] += len(floats) / 16000.0
         heard = ""
@@ -289,8 +332,12 @@ class SherpaWakeListener:
             except Exception as exc:
                 log.warning("sherpa KWS feed failed: %r", exc)
                 return False
-        if not heard:
-            return False
+        if heard:
+            self._seg_had_trigger = True
+        else:
+            heard = self._segment_step(raw)
+            if not heard:
+                return False
         self.stats["triggers"] += 1
         self.stats["last_keyword"] = heard
         self.stats["last_trigger_at"] = time.monotonic()
@@ -298,6 +345,77 @@ class SherpaWakeListener:
         # Reuse the transcript detector purely for its cooldown guard.
         phrase = "جيميناي" if "جيميناي" in self.detector.wake_words else self.detector.wake_words[0]
         return self.detector.feed_transcript(phrase)
+
+    # ------------------------------------------------ segment replay pass
+    _SEG_MAX_S = 2.4
+    _SEG_MIN_S = 0.35
+    _SEG_END_SILENCE_S = 0.35
+    _REPLAY_COOLDOWN_S = 1.2
+
+    def _segment_step(self, raw: list) -> str:
+        """Track one speech segment; on its end, replay-check it once.
+
+        Returns the keyword heard by the replay pass, or "". VAD is plain
+        RMS on raw audio; segment/pre-roll live only in RAM."""
+        if not self._replay_enabled or not raw:
+            return ""
+        dur = len(raw) / 16000.0
+        rms = (sum(v * v for v in raw) / len(raw)) ** 0.5
+        speech = rms > 0.008
+        if not self._seg:
+            self._pre.extend(raw)
+            del self._pre[: max(0, len(self._pre) - 4800)]  # 300 ms
+            if not speech:
+                return ""
+            self._seg = list(self._pre)
+            self._pre = []
+            self._seg_silence_s = 0.0
+            self._seg_had_trigger = False
+            return ""
+        self._seg.extend(raw)
+        self._seg_silence_s = 0.0 if speech else self._seg_silence_s + dur
+        seg_s = len(self._seg) / 16000.0
+        if self._seg_silence_s < self._SEG_END_SILENCE_S and seg_s < self._SEG_MAX_S:
+            return ""
+        segment, self._seg = self._seg, []
+        self._seg_silence_s = 0.0
+        if self._seg_had_trigger or seg_s < self._SEG_MIN_S:
+            return ""
+        now = time.monotonic()
+        if now - self._last_replay_at < self._REPLAY_COOLDOWN_S:
+            return ""
+        self._last_replay_at = now
+        return self._replay_segment(segment)
+
+    def _replay_segment(self, segment: list) -> str:
+        peak = max((abs(v) for v in segment), default=0.0)
+        if peak <= 0.004:
+            return ""
+        gain = min(24.0, 0.5 / peak)
+        audio = [0.0] * 8000 + [max(-1.0, min(1.0, v * gain)) for v in segment] + [0.0] * 16000
+        self.stats["replay_checks"] += 1
+        heard = ""
+        with self._lock:
+            try:
+                stream = self._spotter.create_stream()
+                for i in range(0, len(audio), 800):
+                    stream.accept_waveform(16000, audio[i : i + 800])
+                    while self._spotter.is_ready(stream):
+                        self._spotter.decode_stream(stream)
+                        heard = self._spotter.get_result(stream) or heard
+                        if heard:
+                            break
+                    if heard:
+                        break
+            except Exception as exc:
+                log.warning("sherpa KWS replay failed: %r", exc)
+                return ""
+        if heard:
+            self.stats["replay_triggers"] += 1
+            log.info("sherpa KWS replay heard keyword %s", heard)
+            return "REPLAY:" + heard
+        return ""
+
 
     def _apply_agc(self, floats: list) -> list:
         """Boost quiet speech toward a healthy peak; never attenuate.
@@ -310,7 +428,7 @@ class SherpaWakeListener:
         peak = max(abs(v) for v in floats)
         self.stats["last_peak"] = peak
         if peak > 0.004:
-            desired = min(16.0, max(1.0, 0.35 / peak))
+            desired = min(24.0, max(1.0, 0.5 / peak))
             if desired > self._gain:
                 self._gain = desired  # fast attack: word onset matters
             else:
@@ -330,6 +448,9 @@ class SherpaWakeListener:
                     self._spotter.reset_stream(self._stream)
                 except Exception:
                     pass
+        self._seg = []
+        self._pre = []
+        self._seg_silence_s = 0.0
         self.detector.reset_cooldown()
 
 
@@ -345,6 +466,6 @@ def create_wake_listener() -> SherpaWakeListener:
             or None
         ),
         wake_words=parse_wake_words(os.environ.get("WAKE_WORDS")),
-        cooldown_s=float(os.environ.get("WAKE_COOLDOWN_S", "5")),
+        cooldown_s=float(os.environ.get("WAKE_COOLDOWN_S", "2.5")),
         keywords_file=os.environ.get("SHERPA_KWS_KEYWORDS_FILE", "").strip() or None,
     )
