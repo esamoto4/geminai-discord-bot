@@ -96,21 +96,66 @@ class WakeWordDetector:
         self._last_trigger_at = None
 
 
-# BPE token lines for sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01,
-# generated with: sherpa-onnx-cli text2token --tokens-type bpe
-#   --bpe-model bpe.model --tokens tokens.txt
-# from GEMINI / YA GEMINI / GEMINAI / YA GEMINAI / JEMINAI / YA JEMINAI /
-# JEMINI / YA JEMINI, each with boosting score :2.0 and threshold #0.25.
-# These approximate the spoken Arabic «(يا) جيميناي» (jee-mee-NAY).
-DEFAULT_KEYWORD_LINES = (
-    "▁G E M IN I :2.0 #0.25 @GEMINI",
-    "▁ Y A ▁G E M IN I :2.0 #0.25 @YA_GEMINI",
-    "▁G E M IN A I :2.0 #0.25 @GEMINAI",
-    "▁ Y A ▁G E M IN A I :2.0 #0.25 @YA_GEMINAI",
-    "▁JE M IN A I :2.0 #0.25 @JEMINAI",
-    "▁ Y A ▁JE M IN A I :2.0 #0.25 @YA_JEMINAI",
-    "▁JE M IN I :2.0 #0.25 @JEMINI",
-    "▁ Y A ▁JE M IN I :2.0 #0.25 @YA_JEMINI",
+# BPE token lines for sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.
+# Base forms from sherpa-onnx-cli text2token (bpe); extra forms hand-built
+# from the same token inventory (all tokens verified present in tokens.txt)
+# to cover how Arabic «(يا) جيميناي» (jee-mee-NAY) actually lands in an
+# English acoustic model: JEEMINAI / JIMINAI / JEMENAI / GEEMINAI / ...NAY.
+# Live 2027-01-01: /ask worked but «يا جيميناي» never triggered at
+# score 2.0 / threshold 0.25, so defaults are now score 3.0 / threshold
+# 0.12 (env-tunable, see _keyword_lines). Arabic-TTS tests showed no false
+# wakes on Arabic/English negatives or silence at these settings.
+DEFAULT_KEYWORDS = (
+    ("GEMINI", "▁G E M IN I"),
+    ("YA_GEMINI", "▁ Y A ▁G E M IN I"),
+    ("GEMINAI", "▁G E M IN A I"),
+    ("YA_GEMINAI", "▁ Y A ▁G E M IN A I"),
+    ("JEMINAI", "▁JE M IN A I"),
+    ("YA_JEMINAI", "▁ Y A ▁JE M IN A I"),
+    ("JEMINI", "▁JE M IN I"),
+    ("YA_JEMINI", "▁ Y A ▁JE M IN I"),
+    ("JEEMINAI", "▁JE E M IN A I"),
+    ("YA_JEEMINAI", "▁ Y A ▁JE E M IN A I"),
+    ("JIMINAI", "▁JE I M IN A I"),
+    ("YA_JIMINAI", "▁ Y A ▁JE I M IN A I"),
+    ("JEMENAI", "▁JE ME N A I"),
+    ("YA_JEMENAI", "▁ Y A ▁JE ME N A I"),
+    ("GEEMINAI", "▁G E E M IN A I"),
+    ("YA_GEEMINAI", "▁ Y A ▁G E E M IN A I"),
+    ("JEMINAY", "▁JE M IN A Y"),
+    ("YA_JEMINAY", "▁ Y A ▁JE M IN A Y"),
+    ("JIMINI", "▁JE I M IN I"),
+    ("YA_JIMINI", "▁ Y A ▁JE I M IN I"),
+)
+
+DEFAULT_KEYWORDS_SCORE = 3.0
+DEFAULT_KEYWORDS_THRESHOLD = 0.12
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+def keyword_score() -> float:
+    return _env_float("WAKE_KEYWORDS_SCORE", DEFAULT_KEYWORDS_SCORE)
+
+
+def keyword_threshold() -> float:
+    return _env_float("WAKE_KEYWORDS_THRESHOLD", DEFAULT_KEYWORDS_THRESHOLD)
+
+
+def _keyword_lines(score: float, threshold: float) -> tuple[str, ...]:
+    return tuple(
+        f"{tokens} :{score:g} #{threshold:g} @{tag}"
+        for tag, tokens in DEFAULT_KEYWORDS
+    )
+
+
+DEFAULT_KEYWORD_LINES = _keyword_lines(
+    DEFAULT_KEYWORDS_SCORE, DEFAULT_KEYWORDS_THRESHOLD
 )
 
 _MODEL_FILES = {
@@ -127,17 +172,23 @@ _SPOTTERS: dict = {}
 _SPOTTERS_LOCK = threading.Lock()
 
 
-def _keywords_file() -> str:
-    """Write the embedded keyword lines to a temp file (sherpa needs a path)."""
+def _keywords_file(score: float, threshold: float) -> str:
+    """Write keyword lines (env-tuned score/threshold) to a temp file.
+
+    Per-line :score/#threshold override the spotter-wide defaults in
+    sherpa-onnx, so the env values must be baked into the lines themselves
+    or WAKE_KEYWORDS_* would silently do nothing (the old bug)."""
     fd, path = tempfile.mkstemp(prefix="geminai-keywords-", suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(DEFAULT_KEYWORD_LINES) + "\n")
+        fh.write("\n".join(_keyword_lines(score, threshold)) + "\n")
     return path
 
 
 def _get_spotter(model_path: str, keywords_file: Optional[str]):
+    score, threshold = keyword_score(), keyword_threshold()
+    cache_key = (model_path, keywords_file, score, threshold)
     with _SPOTTERS_LOCK:
-        cached = _SPOTTERS.get(model_path)
+        cached = _SPOTTERS.get(cache_key)
         if cached is not None:
             return cached
         import sherpa_onnx
@@ -147,15 +198,15 @@ def _get_spotter(model_path: str, keywords_file: Optional[str]):
             encoder=os.path.join(model_path, _MODEL_FILES["encoder"]),
             decoder=os.path.join(model_path, _MODEL_FILES["decoder"]),
             joiner=os.path.join(model_path, _MODEL_FILES["joiner"]),
-            keywords_file=keywords_file or _keywords_file(),
+            keywords_file=keywords_file or _keywords_file(score, threshold),
             num_threads=1,  # Render Free is 0.1 CPU; more threads only add RAM
             max_active_paths=4,
-            keywords_score=float(os.environ.get("WAKE_KEYWORDS_SCORE", "1.0")),
-            keywords_threshold=float(os.environ.get("WAKE_KEYWORDS_THRESHOLD", "0.25")),
+            keywords_score=score,
+            keywords_threshold=threshold,
             num_trailing_blanks=2,  # keywords overlap (GEMINAI inside YA GEMINAI)
             provider="cpu",
         )
-        _SPOTTERS[model_path] = spotter
+        _SPOTTERS[cache_key] = spotter
         return spotter
 
 
@@ -180,6 +231,19 @@ class SherpaWakeListener:
         self._spotter = None
         self._stream = None
         self._lock = threading.Lock()
+        # Diagnostics for /status + AGC state (quiet Discord mics were a
+        # likely live-miss cause: TTS at 3% gain never triggers, at full
+        # gain it triggers even at the old threshold).
+        self.stats = {
+            "chunks_fed": 0,
+            "seconds_fed": 0.0,
+            "triggers": 0,
+            "last_keyword": "",
+            "last_trigger_at": None,  # time.monotonic()
+            "last_peak": 0.0,
+            "gain": 1.0,
+        }
+        self._gain = 1.0
         if not model_path:
             self.reason = "SHERPA_KWS_MODEL_PATH غير مضبوط"
             return
@@ -209,6 +273,9 @@ class SherpaWakeListener:
         samples = array("h")
         samples.frombytes(pcm_16k_mono[: len(pcm_16k_mono) - (len(pcm_16k_mono) % 2)])
         floats = [s / 32768.0 for s in samples]
+        floats = self._apply_agc(floats)
+        self.stats["chunks_fed"] += 1
+        self.stats["seconds_fed"] += len(floats) / 16000.0
         heard = ""
         with self._lock:
             try:
@@ -224,10 +291,37 @@ class SherpaWakeListener:
                 return False
         if not heard:
             return False
+        self.stats["triggers"] += 1
+        self.stats["last_keyword"] = heard
+        self.stats["last_trigger_at"] = time.monotonic()
         log.info("sherpa KWS heard keyword %s", heard)
         # Reuse the transcript detector purely for its cooldown guard.
         phrase = "جيميناي" if "جيميناي" in self.detector.wake_words else self.detector.wake_words[0]
         return self.detector.feed_transcript(phrase)
+
+    def _apply_agc(self, floats: list) -> list:
+        """Boost quiet speech toward a healthy peak; never attenuate.
+
+        Fast attack / slow release so gain does not pump inside a word.
+        Near-silence (peak <= 0.004, ~-48 dBFS) is left alone so room
+        noise is not amplified into false wakes."""
+        if not floats:
+            return floats
+        peak = max(abs(v) for v in floats)
+        self.stats["last_peak"] = peak
+        if peak > 0.004:
+            desired = min(16.0, max(1.0, 0.35 / peak))
+            if desired > self._gain:
+                self._gain = desired  # fast attack: word onset matters
+            else:
+                self._gain += (desired - self._gain) * 0.1  # slow release
+        else:
+            self._gain += (1.0 - self._gain) * 0.05
+        self.stats["gain"] = self._gain
+        if self._gain <= 1.01:
+            return floats
+        g = self._gain
+        return [max(-1.0, min(1.0, v * g)) for v in floats]
 
     def reset(self) -> None:
         if self._spotter is not None and self._stream is not None:

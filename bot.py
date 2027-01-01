@@ -796,13 +796,18 @@ class GuildSession:
 
     # ------------------------------------------------------------ audio loop
     async def _feed_wake(self, frame: bytes) -> None:
-        """Local-only wake spotting, ~100 ms chunks. Never transmitted."""
+        """Local-only wake spotting, ~50 ms chunks. Never transmitted.
+
+        Smaller chunks = lower trigger latency and the executor call
+        blocks the audio loop for less time per chunk; the sherpa stream
+        itself is continuous (never reset between chunks), so no context
+        is lost at chunk boundaries."""
         if not self.wake.available:
             return
         self._wake_buffer.extend(discord_frame_to_qwen(frame))
         if len(self._wake_buffer) > 32000:  # ~1 s cap if the executor stalls
             del self._wake_buffer[: len(self._wake_buffer) - 32000]
-        if len(self._wake_buffer) >= 3200:
+        if len(self._wake_buffer) >= 1600:  # 50 ms at 16 kHz mono PCM16
             chunk = bytes(self._wake_buffer)
             self._wake_buffer.clear()
             heard = await asyncio.get_running_loop().run_in_executor(
@@ -884,6 +889,19 @@ class GuildSession:
             if self.gate.state is not BotState.OUT_OF_VOICE and not self.in_voice:
                 self.gate.left_voice()
 
+    def _wake_status_line(self) -> str:
+        if not self.wake.available:
+            return f"كلمة التنبيه: غير مفعّلة ({self.wake.reason})"
+        st = getattr(self.wake, "stats", {})
+        last = st.get("last_trigger_at")
+        ago = f"قبل {time.monotonic() - last:.0f}ث" if last else "ما تنبّهت بعد"
+        return (
+            f"كلمة التنبيه: سمعت {st.get('seconds_fed', 0):.0f}ث صوت محليًا، "
+            f"تنبّهت {st.get('triggers', 0)} مرة (آخرها {ago}"
+            + (f": {st['last_keyword']}" if st.get("last_keyword") else "")
+            + f")، تضخيم الصوت ×{st.get('gain', 1.0):.1f}"
+        )
+
     def status_text(self) -> str:
         lines = [f"بالروم: {'إيه' if self.in_voice else 'لا'}",
                  "استقبال الصوت (DAVE): فك ناجح {dave_ok}، passthrough ناجح {passthrough_ok}، فشل {dave_fail}، "
@@ -891,7 +909,8 @@ class GuildSession:
                      **VOICE_RECV_STATS),
                  "DAVE session: " + _dave_session_diag(
                      getattr(getattr(self.voice, "_connection", None),
-                             "dave_session", None))]
+                             "dave_session", None)),
+                 self._wake_status_line()]
         if self.active and self.started_at and VOICE_BACKEND == "gemini":
             now = time.monotonic()
             remaining = self.window.remaining_s(now)
