@@ -17,10 +17,12 @@ Behaviour contract (quota protection first):
   reconnect may count as another free-tier request.
 - Qwen backend is unchanged: session opens on /ask/wake, closes after
   IDLE_TIMEOUT_S (20s) silence or MAX_SESSION_S (600s).
-- With DISCORD_GUILD_ID + DISCORD_VOICE_CHANNEL_ID set, the bot auto-joins
-  that channel on startup and rejoins after disconnects/restarts with
-  exponential backoff (unless someone ran /leave, which pauses auto-rejoin
-  until /join or a restart).
+- On startup the bot auto-joins voice: the DISCORD_GUILD_ID +
+  DISCORD_VOICE_CHANNEL_ID channel if both are set, otherwise the first
+  guild's voice channel named "Lobby" (else first with members, else first
+  voice channel). It rejoins after disconnects/restarts with exponential
+  backoff, unless someone ran /leave, which pauses auto-rejoin until
+  /join or a restart.
 - Secrets come only from environment variables; nothing is hardcoded/logged.
 
 Commands work both as slash commands (/join ...) and text commands (!join ...).
@@ -1124,35 +1126,72 @@ async def do_status(ctx) -> str:
 
 
 # ------------------------------------------------------------- auto-rejoin
-async def _supervisor() -> None:
-    """24/7 presence: keep the bot in the configured voice channel.
+def pick_auto_voice_channel(guilds):
+    """Pick (guild, channel) to auto-join when no env IDs are configured.
 
-    Rejoins after disconnects/restarts with exponential backoff. A manual
-    /leave pauses this until /join or restart. Never opens a backend session.
+    First guild that has voice channels wins; within it prefer a channel
+    named "Lobby" (case-insensitive), else the first channel with members,
+    else the first voice channel. Returns None if no guild has one.
     """
-    if not CONFIG_GUILD_ID or not CONFIG_VOICE_CHANNEL_ID:
-        log.info("Auto-rejoin disabled (DISCORD_GUILD_ID/DISCORD_VOICE_CHANNEL_ID unset)")
-        return
+    for guild in guilds or []:
+        channels = list(getattr(guild, "voice_channels", None) or [])
+        if not channels:
+            continue
+        for channel in channels:
+            if str(getattr(channel, "name", "")).strip().lower() == "lobby":
+                return guild, channel
+        for channel in channels:
+            if getattr(channel, "members", None):
+                return guild, channel
+        return guild, channels[0]
+    return None
+
+
+async def _supervisor() -> None:
+    """24/7 presence: keep the bot in a voice channel, silent.
+
+    Target is the configured DISCORD_GUILD_ID/DISCORD_VOICE_CHANNEL_ID
+    channel when both are set; otherwise auto-discovered via
+    pick_auto_voice_channel (Lobby first) so no env IDs are needed.
+    Rejoins after disconnects/restarts with exponential backoff. A manual
+    /leave pauses this until /join or restart (session.manual_leave).
+    Never opens a backend session.
+    """
+    configured = bool(CONFIG_GUILD_ID and CONFIG_VOICE_CHANNEL_ID)
+    if not configured:
+        log.info("Auto-join: no DISCORD_GUILD_ID/DISCORD_VOICE_CHANNEL_ID; "
+                 "will join Lobby / first busy / first voice channel")
     attempt = 0
     while True:
         try:
-            session = get_session(CONFIG_GUILD_ID)
+            if configured:
+                guild = bot.get_guild(CONFIG_GUILD_ID)
+                channel = guild.get_channel(CONFIG_VOICE_CHANNEL_ID) if guild else None
+                if channel is None:
+                    log.warning("Configured voice channel %s not found; retrying",
+                                CONFIG_VOICE_CHANNEL_ID)
+                    await asyncio.sleep(backoff_delay(attempt))
+                    attempt += 1
+                    continue
+            else:
+                picked = pick_auto_voice_channel(bot.guilds)
+                if picked is None:
+                    log.warning("Auto-join: no voice channel found yet; retrying")
+                    await asyncio.sleep(backoff_delay(attempt))
+                    attempt += 1
+                    continue
+                guild, channel = picked
+            session = get_session(guild.id)
             if session.manual_leave or session.in_voice:
                 attempt = 0
                 await asyncio.sleep(5)
-                continue
-            guild = bot.get_guild(CONFIG_GUILD_ID)
-            channel = guild.get_channel(CONFIG_VOICE_CHANNEL_ID) if guild else None
-            if channel is None:
-                log.warning("Configured voice channel %s not found; retrying", CONFIG_VOICE_CHANNEL_ID)
-                await asyncio.sleep(backoff_delay(attempt))
-                attempt += 1
                 continue
             if CONFIG_TEXT_CHANNEL_ID and session.notify_channel is None:
                 session.notify_channel = guild.get_channel(CONFIG_TEXT_CHANNEL_ID)
             await session.connect_to(channel)
             attempt = 0
-            log.info("Auto-joined configured voice channel %s (silent)", channel.id)
+            log.info("Auto-joined voice channel %s (%r, guild %s, silent)",
+                     channel.id, getattr(channel, "name", "?"), guild.id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
